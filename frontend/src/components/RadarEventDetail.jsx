@@ -485,7 +485,7 @@ const RadarEventDetail = ({ threadId, initialPostUri, onBack, onLogoClick }) => 
               <div className={styles.block}>
                 <div className={styles.blockTitle}>🤖 真實政策決策</div>
                 <p className={styles.hintText}>
-                  按下按鈕後，這則真實貼文會以截止點前的回覆樹計算當地模型排序分數，由 Verification Agent 取得證據，再交給固定規則產生建議。背景排程只讀查證快取；LLM 用於手動查證與單篇覆核。只會寫入決策紀錄，不會真的刪文或調整曝光。
+                  按下按鈕後，這則真實貼文會以截止點前的回覆樹計算當地模型排序分數，由 Verification Agent 取得證據，再交給固定規則產生建議。背景排程只讀查證快取。自動查證預設關閉，開啟後每輪最多新查一個快取鍵。LLM 用於手動查證、單篇覆核與自動查證。自動查證只在模型服務位址為本機時啟用。只會寫入決策紀錄，不會真的刪文或調整曝光。
                 </p>
                 <button
                   className={styles.actionBtn}
@@ -553,8 +553,10 @@ const RadarEventDetail = ({ threadId, initialPostUri, onBack, onLogoClick }) => 
                 )}
                 {eventBudget && policyRun?.data?.action !== 'deferred_not_scoreable' && (
                   <p className={styles.hintText}>
-                    這個事件（{thread.member_count} 則貼文共用）本身的配額：過去 24 小時已用 <b>{eventBudget.total_used_last_24h}</b> / <b>{eventBudget.total_budget}</b> 則。
-                    每個事件各自有自己的配額，不會被其他不相關的事件搶走。
+                    <span>
+                      這個事件（{thread.member_count} 則貼文共用）本身的配額：過去 24 小時已用 <b>{eventBudget.total_used_last_24h}</b> / <b>{eventBudget.total_budget}</b> 則。
+                      每個事件各自有自己的配額，不會被其他不相關的事件搶走。
+                    </span>
                   </p>
                 )}
                 {interventions.loading && <div className={styles.hintText}><span className={styles.spinnerSmall} />載入中...</div>}
