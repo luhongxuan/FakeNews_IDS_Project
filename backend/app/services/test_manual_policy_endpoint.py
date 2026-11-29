@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 
 from app.models.schema import InterventionDecision, RadarThread
 from app.routers import radar
-from app.routers.radar import _verify_cache_key
+from app.routers.radar import _claim_text_and_key
 
 
 class _FakeQuery:
@@ -79,14 +79,8 @@ class ManualPolicyEndpointSmokeTest(unittest.TestCase):
     def _run_with_evidence(self, evidence):
         thread = _radar_thread()
         db = _FakeSession(thread)
-        # Fixed per review (Live Radar Event Discovery V2, phase 5): manual_policy_decision
-        # now looks up verification_batch["results"] by _verify_cache_key(thread_id) (the
-        # SAME hashed key every other verification pathway in radar.py/intervention_agent.py
-        # uses -- is_confirmed_true, get_verification_status_for, the /verify endpoint),
-        # not the raw thread_id string this mock previously used. This thread has no
-        # members, so it is never ambiguous (see event_clustering_v2.is_cluster_claim_
-        # ambiguous on an empty list) -- the cluster-level key is what's actually looked up.
-        cache_key = _verify_cache_key(str(thread.id))
+        # The manual endpoint and /verify use the same event-plus-text key.
+        cache_key = _claim_text_and_key(thread, str(thread.id), thread.representative_uri)[1]
         verification = {
             "results": {cache_key: evidence},
             "checked_now": [cache_key],
@@ -110,9 +104,7 @@ class ManualPolicyEndpointSmokeTest(unittest.TestCase):
                     str(thread.id), thread.representative_uri, False, db,
                 )
             )
-        # Regression check for the actual bug fix: run_batch_verification must be called
-        # with the SAME hashed cluster_thread_id every other verification pathway uses,
-        # never the raw thread_id.
+        # The verifier must receive the same text-derived key as the other paths.
         called_input = run_batch_verification_mock.call_args.args[1]
         self.assertEqual(cache_key, called_input[0]["cluster_thread_id"])
         return response, db

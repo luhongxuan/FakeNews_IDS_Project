@@ -159,7 +159,7 @@ class AutoQueuePureTest(unittest.TestCase):
                              decided_at=NOW, report_jsonb={"policy_version": "live_policy_v2_bluesky_local"})
         self.assertEqual([], auto.latest_pending([old, newer, v2]))
 
-    def test_candidate_membership_age_and_confirmed_true(self):
+    def test_candidate_membership_age_without_event_wide_true_skip(self):
         thread = SimpleNamespace(id="event", representative_uri="a",
                                  representative_created_at=NOW - timedelta(hours=24),
                                  members=[{"uri": "old", "created_at": (NOW-timedelta(hours=24, seconds=1)).isoformat()},
@@ -174,12 +174,9 @@ class AutoQueuePureTest(unittest.TestCase):
         class DB:
             def query(self, model):
                 return Query(rows if model is InterventionDecision else [thread] if model is RadarThread else [])
-        with (patch.object(auto.intervention_agent, "is_confirmed_true", return_value=False),
-              patch("app.routers.radar._verification_context", return_value=("", None, "key", False))):
+        with patch("app.routers.radar._verification_context", return_value=("", None, "key", False)):
             selected = auto._pending_candidates(DB(), NOW)
         self.assertEqual(["a"], [item.decision.post_uri for item in selected])
-        with patch.object(auto.intervention_agent, "is_confirmed_true", return_value=True):
-            self.assertEqual([], auto._pending_candidates(DB(), NOW))
 
     def test_same_key_groups_write_earlier_checkpoint_first_with_saved_scores(self):
         def build(uri, checkpoint, score):

@@ -204,13 +204,18 @@ def mark_reviewed(thread_id: str, reviewed: bool = Query(True), db: Session = De
     return _serialize(thread)
 
 
-def _verify_cache_key(thread_id: str) -> str:
+def _verify_cache_key(material: str) -> str:
     # VERIFICATION_PROMPT_VERSION folded in for the same reason as
-    # factcheck.py's _cache_key -- see that constant's docstring. Must match
-    # app/services/intervention_agent.py's own copy of this formula exactly
-    # (duplicated there, not imported, to avoid a router->service->router
-    # import cycle) -- see that copy's comment.
-    return "radar_" + hashlib.sha256(f"{VERIFICATION_PROMPT_VERSION}|{thread_id}".encode("utf-8")).hexdigest()[:24]
+    # factcheck.py's _cache_key -- see that constant's docstring.
+    return "radar_" + hashlib.sha256(f"{VERIFICATION_PROMPT_VERSION}|{material}".encode("utf-8")).hexdigest()[:24]
+
+
+def _claim_text_and_key(thread: RadarThread, thread_id: str, target_uri: str) -> tuple[str, str]:
+    """Use the selected post's exact text for both verification and its cache key."""
+    member = next((m for m in thread.members if m.get("uri") == target_uri), None)
+    claim_text = (member or {}).get("text") or thread.representative_text
+    text_hash = hashlib.sha256(claim_text.strip().encode("utf-8")).hexdigest()
+    return claim_text, _verify_cache_key(f"{thread_id}:text:{text_hash}")
 
 
 def _verification_context(thread: RadarThread, thread_id: str, target_uri: str, created_at) -> tuple[str, str | None, str, bool]:
@@ -219,32 +224,15 @@ def _verification_context(thread: RadarThread, thread_id: str, target_uri: str, 
     manual_policy_decision so both ALWAYS check the exact same evidence for
     the exact same claim.
 
-    Before this existed, the two panels disagreed constantly: this plain
-    /verify endpoint always checked thread.representative_text (the whole
-    cluster's representative post, which may not even be the post on
-    screen) with NO post_date, while manual_policy_decision checked the
-    SPECIFIC selected post's own text with its real post_date. post_date
-    matters a lot, not just for bookkeeping -- run_verification anchors its
-    search queries to that year (see _heuristic_query's docstring); without
-    it, an ambiguous/old-sounding claim (e.g. one that name-drops a JFK-era
-    figure) tends to pull up unrelated historical search results and the
-    agent lands on "insufficient evidence", where the date-anchored search
-    used by manual_policy_decision correctly finds the real, recent story
-    and confidently refutes. Two different inputs to the same underlying
-    agent, hashed into two different cache keys, will keep disagreeing no
-    matter how good the agent is -- the fix is to stop asking it two
-    different questions, not to make the model more consistent.
+    Verification text and key come from _claim_text_and_key, so callers can
+    request both without computing the ambiguity flag. The date anchors
+    searches but does not affect the key.
     """
-    member = next((m for m in thread.members if m.get("uri") == target_uri), None)
-    claim_text = (member or {}).get("text") or thread.representative_text
+    claim_text, cache_key = _claim_text_and_key(thread, thread_id, target_uri)
     post_date = created_at.strftime("%Y-%m-%d") if created_at else None
-    # Same ambiguous-cluster guard as manual_policy_decision (see its own
-    # comment) -- an ambiguous cluster's posts must never share one cache
-    # key, or one post's evidence could silently "verify" a different post's
-    # claim.
+    # Ambiguity still downgrades hard to soft; it no longer changes the key.
     member_signatures = [extract_event_signature(m.get("text", "")) for m in thread.members]
     is_ambiguous_cluster = event_clustering_v2.is_cluster_claim_ambiguous(member_signatures)
-    cache_key = _verify_cache_key(f"{thread_id}:{target_uri}") if is_ambiguous_cluster else _verify_cache_key(thread_id)
     return claim_text, post_date, cache_key, is_ambiguous_cluster
 
 
@@ -332,13 +320,16 @@ async def get_radar_intervention_score(thread_id: str, post_uri: str | None = Qu
         raise HTTPException(status_code=503, detail=str(error)) from error
 
 
-async def _review_and_persist(db: Session, thread_id: str, target_uri: str, created_at) -> dict:
+async def _review_and_persist(db: Session, thread_id: str, target_uri: str, created_at,
+                              verification_cache_key: str) -> dict:
     """Shared by the on-demand endpoint and the background scheduler below:
     fetch the live thread, run the triage agent, persist the decision.
     """
     elapsed_minutes = (datetime.now(timezone.utc) - created_at).total_seconds() / 60
     thread_json = await bluesky_source.get_post_thread(target_uri)
-    decision = await intervention_agent.run_intervention_review(db, thread_id, thread_json, created_at, elapsed_minutes)
+    decision = await intervention_agent.run_intervention_review(
+        db, thread_id, thread_json, created_at, elapsed_minutes,
+        verification_cache_key=verification_cache_key)
 
     checkpoints_reviewed = decision.get("checkpoints_reviewed") or []
     if checkpoints_reviewed:
@@ -390,7 +381,8 @@ async def review_radar_thread_intervention(thread_id: str, post_uri: str | None 
         raise HTTPException(status_code=422, detail="This post has no known creation time to measure elapsed time from")
 
     try:
-        decision = await _review_and_persist(db, thread_id, target_uri, created_at)
+        _claim_text, verification_cache_key = _claim_text_and_key(thread, thread_id, target_uri)
+        decision = await _review_and_persist(db, thread_id, target_uri, created_at, verification_cache_key)
     except httpx.HTTPError as error:
         raise HTTPException(status_code=502, detail=f"Could not fetch Bluesky thread: {error}") from error
     except local_live.LocalModelError as error:
@@ -455,22 +447,8 @@ async def manual_policy_decision(
             raise HTTPException(status_code=503, detail=str(error)) from error
         raise HTTPException(status_code=422, detail="This post has no known creation time")
 
-    # Live Radar Event Discovery V2, phase 5 (decision safety): if this cluster's own
-    # members disagree on explicit location/incident-type signals, it must NOT be
-    # treated as one shared claim -- v1's clustering (event_clustering.py) never checks
-    # entity conflicts at merge time (see event_clustering_v2.py's own docstring for a
-    # real example this caught: three unrelated shootings merged into one cluster), so
-    # an ALREADY-formed cluster can still be ambiguous even though it passed the v1
-    # similarity gate. An ambiguous cluster gets its own PER-POST verification cache key
-    # (never the cluster-shared one) so this post's evidence can never be silently
-    # satisfied by, or leak into, a different real event's verification result.
-    # claim_text/post_date/verification_cache_key come from the SAME
-    # _verification_context helper the plain /verify endpoints above use --
-    # this used to compute its own copy inline (representative_text-only,
-    # no date anchor was never the issue here, but keeping two independent
-    # copies of this logic is how it drifted from /verify in the first
-    # place), so this endpoint and /verify can never again check two
-    # different claims/dates for what looks like the same post on screen.
+    # The same context helper serves this endpoint and plain /verify. The
+    # ambiguity flag only downgrades a hard action; it cannot change the key.
     claim_text, post_date, verification_cache_key, is_ambiguous_cluster = _verification_context(
         thread, thread_id, target_uri, created_at,
     )
@@ -518,17 +496,8 @@ async def manual_policy_decision(
         return {**_manual_policy_decision_to_response(row), "cached_decision": False}
     ranking_score = rf_result["ranking_score"]
 
-    # Fixed per review (Live Radar Event Discovery V2, phase 5): this endpoint used to
-    # pass the RAW `thread_id` here as cluster_thread_id, so run_batch_verification would
-    # read/write VerificationReport.thread_id=<raw UUID> -- a DIFFERENT key from every
-    # other verification pathway in this file (get_radar_verification/verify_radar_thread
-    # and intervention_agent.get_verification_status_for/is_confirmed_true all key off
-    # _verify_cache_key(thread_id), a SHA256 hash). The two caches never saw each other's
-    # writes: a thread confirmed true via THIS endpoint would still show as "unverified"
-    # to is_confirmed_true's hard safety gate (and vice versa), and calling both endpoints
-    # for the same thread paid for two independent real verification calls instead of one
-    # cached one. Now uses the same _verify_cache_key(...) formula as everything else
-    # (or, for an ambiguous cluster, the per-post variant computed above).
+    # Use the same text-derived key and exact claim text as the plain /verify
+    # endpoints. An old event-wide report cannot satisfy this lookup.
     verification_input = [{
         "post_uri": target_uri,
         "cluster_thread_id": verification_cache_key,
@@ -787,36 +756,30 @@ def _due_for_review(db: Session) -> list[tuple[RadarThread, int, list[tuple[str,
     included, not an arbitrary global cap, since the ranking needs to see
     the whole competing set to mean anything.
 
-    Verification (is_confirmed_true) stays at the event level -- threads
-    clustered together are near-duplicates of the same underlying claim by
-    construction (event_clustering.py's cosine-similarity threshold), so
-    an event confirmed true makes every thread under it ineligible too.
-    Those get auto-dismissed right here with no LLM call: this project
-    only spends its limited intervention budget on rumours (PHEME's sense:
-    unverified or contested claims), never on content already confirmed
-    accurate, enforced in plain Python rather than left to the agent to
-    honor as an instruction.
+    Confirmation is checked for each post's text cache key. A confirmed-true
+    post is dismissed without an LLM call only if it has no decision yet;
+    other posts in the same event remain eligible for normal scoring.
     """
     event_groups: list[tuple[RadarThread, float, dict[int, list[tuple[str, object]]]]] = []
     for thread in db.query(RadarThread).order_by(RadarThread.last_seen_at.desc()).limit(30).all():
-        if intervention_agent.is_confirmed_true(db, str(thread.id)):
-            for post_uri, _created_at, _velocity in _member_candidates(thread):
-                already = db.query(InterventionDecision).filter_by(thread_id=str(thread.id), post_uri=post_uri).first()
-                if already:
-                    continue
-                db.add(InterventionDecision(
-                    thread_id=str(thread.id), post_uri=post_uri,
-                    checkpoint_minutes=0, action="dismiss", confidence=1.0,
-                    reasoning="Auto-dismissed without an LLM call: verification agent already confirmed this event as true, so no thread under it is eligible for intervention.",
-                    report_jsonb={"auto": True},
-                ))
-            db.commit()
-            continue
-
         by_checkpoint: dict[int, list[tuple[str, object]]] = {}
         max_velocity = 0.0
         recently_intervened = _recent_intervened_post_uris(db, str(thread.id))
+        dismissed = False
         for post_uri, created_at, velocity in _member_candidates(thread):
+            _claim_text, cache_key = _claim_text_and_key(thread, str(thread.id), post_uri)
+            if intervention_agent.is_confirmed_true(db, cache_key):
+                already = db.query(InterventionDecision).filter_by(thread_id=str(thread.id), post_uri=post_uri).first()
+                if not already:
+                    db.add(InterventionDecision(
+                        thread_id=str(thread.id), post_uri=post_uri,
+                        checkpoint_minutes=0, action="dismiss", confidence=1.0,
+                        reasoning="同一段文字的查證結果有足夠信心支持此主張，無需處理。",
+                        report_jsonb={"auto": True, "policy_version": manual_intervention_mvp.POLICY_VERSION,
+                                      "verification_cache_key": cache_key},
+                    ))
+                    dismissed = True
+                continue
             if post_uri in recently_intervened:
                 continue
             elapsed_seconds = (datetime.now(timezone.utc) - created_at).total_seconds()
@@ -833,6 +796,9 @@ def _due_for_review(db: Session) -> list[tuple[RadarThread, int, list[tuple[str,
                 continue  # already reviewed at this or a later checkpoint
             by_checkpoint.setdefault(checkpoint_minutes, []).append((post_uri, created_at))
             max_velocity = max(max_velocity, velocity)
+
+        if dismissed:
+            db.commit()
 
         if by_checkpoint:
             event_groups.append((thread, max_velocity, by_checkpoint))

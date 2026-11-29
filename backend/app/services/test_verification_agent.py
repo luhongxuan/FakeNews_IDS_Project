@@ -22,6 +22,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
@@ -56,9 +57,8 @@ class DifferentEventIsNotRefutationPromptRuleTest(unittest.TestCase):
 
 class VerificationPromptVersionCacheKeyTest(unittest.TestCase):
     """VERIFICATION_PROMPT_VERSION must actually change every cache key
-    derived from it -- both duplicated _verify_cache_key copies (radar.py's
-    router-level one and intervention_agent.py's, which must stay identical
-    to each other -- see their own comments) and factcheck.py's _cache_key.
+    derived from it -- radar.py's single _verify_cache_key and
+    factcheck.py's separate _cache_key.
     Bumping this constant is how a prompt/reasoning fix invalidates every
     VerificationReport produced under the old, since-fixed reasoning."""
 
@@ -78,14 +78,27 @@ class VerificationPromptVersionCacheKeyTest(unittest.TestCase):
             key_new = radar._verify_cache_key(thread_id)
         self.assertNotEqual(key_old, key_new)
 
-    def test_radar_router_and_intervention_agent_derive_the_identical_key(self) -> None:
-        # The two copies (duplicated to avoid a circular import -- see both
-        # docstrings) must never drift apart, or is_confirmed_true / the
-        # background scheduler would silently stop seeing manually-produced
-        # verification reports (and vice versa).
+    def test_status_tool_uses_router_key_without_rehashing(self) -> None:
         from app.services import intervention_agent
-        thread_id = "some-thread-uuid"
-        self.assertEqual(radar._verify_cache_key(thread_id), intervention_agent._verify_cache_key(thread_id))
+        thread = SimpleNamespace(members=[{"uri": "synthetic-post", "text": "synthetic claim"}],
+                                 representative_text="fallback")
+        key = radar._claim_text_and_key(thread, "synthetic-event", "synthetic-post")[1]
+        seen = {}
+
+        class Query:
+            def filter_by(self, **values):
+                seen.update(values)
+                return self
+
+            def first(self):
+                return SimpleNamespace(report_jsonb={"credibility": "likely_true", "confidence": 0.9})
+
+        class DB:
+            def query(self, _model):
+                return Query()
+
+        self.assertTrue(intervention_agent.is_confirmed_true(DB(), key))
+        self.assertEqual(key, seen["thread_id"])
 
     def test_version_is_a_non_empty_string(self) -> None:
         self.assertIsInstance(verification_agent.VERIFICATION_PROMPT_VERSION, str)

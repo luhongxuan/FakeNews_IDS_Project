@@ -232,7 +232,7 @@ const InterventionReviewPanel = ({ onBack, onLogoClick, onOpenThread }) => {
       </header>
 
       <div className={styles.explainer}>
-        {displayMode === 'decisions' && '真實決策紀錄：先有可引用的反面證據才建議限制。背景排程只讀查證快取；自動查證預設關閉，開啟後每輪最多新查一個快取鍵。全部都只是建議，不會自動刪文或隱藏內容。'}
+        {displayMode === 'decisions' && '真實決策紀錄：先有可引用的反面證據才建議限制。查證結果依事件與貼文文字分開保存。背景排程只讀查證快取；自動查證預設關閉，開啟後每輪最多新查一個快取鍵。全部都只是建議，不會自動刪文或隱藏內容。'}
         {displayMode === 'radar' && '貼文內容、時間、事件分群與互動量來自真實 Bluesky 雷達資料；介入層級是在尚未完成 RF／Agent 時的透明前端預覽規則，只能產生 Soft 或 None，不是模型成績。預設只顯示有多個同事件貼文或有足夠回覆的事件（display_eligible，工程展示門檻，非驗證過的研究結果），以及標示為「可能包含不同事件」的 ambiguous_review 事件（會顯示紅色警示，不代表已確認同一事件）；點「展開全部」可看到被隱藏的低訊號 singleton。點選事件可進入真實傳播圖與查證頁面。'}
         {displayMode === 'demo' && '這是可獨立展示的合成範例：展現排序分數、查證狀態與分級介入建議如何組合。數字不是研究成績。'}
       </div>
@@ -321,7 +321,7 @@ const InterventionReviewPanel = ({ onBack, onLogoClick, onOpenThread }) => {
                     {ACTION_LABEL[decision.action] || decision.action}
                   </span>
                   <span className={styles.checkpointTag}>第 {decision.checkpoint_minutes} 分鐘</span>
-                  {decision.action !== 'deferred_not_scoreable' && decision.verification_status !== 'not_checked' && <span className={styles.confidenceTag}>信心 {Math.round(decision.confidence * 100)}%</span>}
+                  {decision.action !== 'deferred_not_scoreable' && decision.action !== 'insufficient_evidence' && decision.verification_status !== 'not_checked' && <span className={styles.confidenceTag}>信心 {Math.round(decision.confidence * 100)}%</span>}
                   {decision.action !== 'deferred_not_scoreable' && decision.verification_status !== 'not_checked' && decision.evidence_state && <span className={styles.evidenceTag}>{decision.evidence_state}</span>}
                   {decision.action !== 'deferred_not_scoreable' && decision.verification_status !== 'not_checked' && decision.risk_level && <span className={styles.riskTag}>{decision.risk_level}</span>}
                   {decision.action !== 'deferred_not_scoreable' && decision.verification_status !== 'not_checked' && decision.action_strength && <span className={styles.strengthTag}>模擬強度 {decision.action_strength}</span>}
@@ -333,6 +333,7 @@ const InterventionReviewPanel = ({ onBack, onLogoClick, onOpenThread }) => {
                   {decision.action !== 'deferred_not_scoreable' && !decision.scorer_id && decision.predicted_reach != null && <span className={styles.reachTag}>舊版 RF（PHEME 模型）當時輸出：+{Math.round(decision.predicted_reach)}（未在 Bluesky 上校準）</span>}
                   {decision.source === 'auto_verification' && <span className={styles.evidenceTag}>自動查證</span>}
                   {decision.policy_version === 'live_policy_v2_bluesky_local' && decision.action === 'soft' && <span className={styles.evidenceTag}>舊版規則：未查證也可能建議限制</span>}
+                  {decision.policy_version === 'live_policy_v3_evidence_gated' && decision.verification_status === 'checked' && <span className={styles.evidenceTag}>舊版規則：查證對象可能是同事件另一則</span>}
                 </div>
                 {decision.representative_text && <div className={styles.eventText}>{decision.representative_text}</div>}
                 <div className={styles.rowText}>{decision.action === 'deferred_not_scoreable' ? '截止點前沒有可觀察的回覆，未評分、未查證。' : decision.action === 'needs_verification' ? '尚未查證' : decision.action === 'insufficient_evidence' ? (decision.retrieval_empty ? '已查證，但搜尋沒有取得任何結果' : '已查證，未找到足以建議限制的反面證據') : decision.reasoning}</div>

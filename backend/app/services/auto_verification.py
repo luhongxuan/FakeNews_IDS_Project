@@ -98,7 +98,8 @@ def latest_pending(rows: list[InterventionDecision]) -> list[InterventionDecisio
         latest.setdefault((row.thread_id, row.post_uri), row)
     return [row for row in latest.values()
             if row.action == "needs_verification"
-            and (row.report_jsonb or {}).get("policy_version") == manual_intervention_mvp.POLICY_VERSION]
+            and (row.report_jsonb or {}).get("policy_version") in (
+                "live_policy_v3_evidence_gated", manual_intervention_mvp.POLICY_VERSION)]
 
 
 async def ollama_responds(api_base: str) -> bool:
@@ -126,17 +127,12 @@ def _pending_candidates(db, now: datetime) -> list[CandidateRow]:
     rows = db.query(InterventionDecision).order_by(InterventionDecision.decided_at.desc()).all()
     threads = {str(item.id): item for item in db.query(RadarThread).all()}
     result = []
-    confirmed_true = {}
     for row in latest_pending(rows):
         thread = threads.get(row.thread_id)
         if thread is None:
             continue
         created = _created_at(thread, row.post_uri)
         if not within_day(created, now):
-            continue
-        if str(thread.id) not in confirmed_true:
-            confirmed_true[str(thread.id)] = intervention_agent.is_confirmed_true(db, str(thread.id))
-        if confirmed_true[str(thread.id)]:
             continue
         claim, date, key, ambiguous = radar._verification_context(thread, str(thread.id), row.post_uri, created)
         result.append(CandidateRow(row, thread, created, key, ambiguous, claim, date))

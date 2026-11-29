@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from app.services import intervention_policy
 
-POLICY_VERSION = "live_policy_v3_evidence_gated"
+POLICY_VERSION = "live_policy_v4_per_text_cache"
 
 ACTION_STRENGTH = {
     "hard": "75-100%",

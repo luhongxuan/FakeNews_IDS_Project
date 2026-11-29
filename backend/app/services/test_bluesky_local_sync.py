@@ -140,7 +140,8 @@ class LocalSyncTest(unittest.TestCase):
 
     def test_due_review_excludes_recently_intervened_post(self):
         created = datetime.now(timezone.utc) - timedelta(minutes=11)
-        thread = SimpleNamespace(id="synthetic", last_seen_at=created)
+        thread = SimpleNamespace(id="synthetic", last_seen_at=created, representative_text="claim",
+                                 members=[{"uri": "prior", "text": "claim"}, {"uri": "new", "text": "claim"}])
         db = _Session([thread])
         with (patch.object(intervention_agent, "is_confirmed_true", return_value=False),
               patch.object(radar, "_member_candidates", return_value=[("prior", created, 2.0), ("new", created, 1.0)]),
@@ -151,10 +152,12 @@ class LocalSyncTest(unittest.TestCase):
 
     def test_confirmed_true_auto_dismiss_remains(self):
         created = datetime.now(timezone.utc) - timedelta(minutes=11)
-        thread = SimpleNamespace(id="synthetic", last_seen_at=created)
+        thread = SimpleNamespace(id="synthetic", last_seen_at=created, representative_text="claim",
+                                 members=[{"uri": "synthetic-post", "text": "claim"}])
         db = _Session([thread])
         with (patch.object(intervention_agent, "is_confirmed_true", return_value=True),
-              patch.object(radar, "_member_candidates", return_value=[("synthetic-post", created, 1.0)])):
+              patch.object(radar, "_member_candidates", return_value=[("synthetic-post", created, 1.0)]),
+              patch.object(radar, "_recent_intervened_post_uris", return_value=set())):
             groups = radar._due_for_review(db)
         self.assertEqual([], groups)
         self.assertEqual(1, db.commits)

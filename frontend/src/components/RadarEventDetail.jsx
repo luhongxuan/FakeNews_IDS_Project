@@ -485,7 +485,7 @@ const RadarEventDetail = ({ threadId, initialPostUri, onBack, onLogoClick }) => 
               <div className={styles.block}>
                 <div className={styles.blockTitle}>🤖 真實政策決策</div>
                 <p className={styles.hintText}>
-                  按下按鈕後，這則真實貼文會以截止點前的回覆樹計算當地模型排序分數，由 Verification Agent 取得證據，再交給固定規則產生建議。背景排程只讀查證快取。自動查證預設關閉，開啟後每輪最多新查一個快取鍵。LLM 用於手動查證、單篇覆核與自動查證。自動查證只在模型服務位址為本機時啟用。只會寫入決策紀錄，不會真的刪文或調整曝光。
+                  按下按鈕後，這則真實貼文會以截止點前的回覆樹計算當地模型排序分數，由 Verification Agent 取得證據，再交給固定規則產生建議。查證結果依事件與貼文文字分開保存。背景排程只讀查證快取。自動查證預設關閉，開啟後每輪最多新查一個快取鍵。LLM 用於手動查證、單篇覆核與自動查證。自動查證只在模型服務位址為本機時啟用。只會寫入決策紀錄，不會真的刪文或調整曝光。
                 </p>
                 <button
                   className={styles.actionBtn}
@@ -516,6 +516,7 @@ const RadarEventDetail = ({ threadId, initialPostUri, onBack, onLogoClick }) => 
                       {policyRun.data.cached_decision && <span className={styles.auditChip}>已存決策</span>}
                       {policyRun.data.source === 'auto_verification' && <span className={styles.auditChip}>自動查證</span>}
                       {policyRun.data.policy_version === 'live_policy_v2_bluesky_local' && policyRun.data.action === 'soft' && <span className={styles.auditChip}>舊版規則：未查證也可能建議限制</span>}
+                      {policyRun.data.policy_version === 'live_policy_v3_evidence_gated' && policyRun.data.verification_status === 'checked' && <span className={styles.auditChip}>舊版規則：查證對象可能是同事件另一則</span>}
                     </div>
                     <div className={styles.auditGrid}>
                       <span>Checkpoint <b>{policyRun.data.checkpoint_minutes} 分鐘</b></span>
@@ -523,7 +524,7 @@ const RadarEventDetail = ({ threadId, initialPostUri, onBack, onLogoClick }) => 
                       {policyRun.data.scorer_id && <span>此時間點模型：{policyRun.data.evaluation_status === 'reproduced_exploratory_study' ? '探索性評估過' : '尚未評估'}</span>}
                       {!policyRun.data.scorer_id && policyRun.data.predicted_reach != null && <span>舊版 RF（PHEME 模型）當時輸出：+{Math.round(policyRun.data.predicted_reach)}（未在 Bluesky 上校準）</span>}
                       {policyRun.data.verification_status !== 'not_checked' && <span>證據 <b>{CREDIBILITY_LABEL[policyRun.data.effective_credibility] || policyRun.data.effective_credibility}</b></span>}
-                      {policyRun.data.verification_status !== 'not_checked' && <span>查證信心 <b>{Math.round((policyRun.data.verification_confidence || 0) * 100)}%</b></span>}
+                      {policyRun.data.action !== 'insufficient_evidence' && policyRun.data.verification_status !== 'not_checked' && <span>查證信心 <b>{Math.round((policyRun.data.verification_confidence || 0) * 100)}%</b></span>}
                       {policyRun.data.verification_status !== 'not_checked' && policyRun.data.risk_weight != null && <span>Risk weight <b>{policyRun.data.risk_weight}</b></span>}
                       {policyRun.data.verification_status !== 'not_checked' && policyRun.data.priority != null && <span>Priority <b>{policyRun.data.priority.toFixed(2)}</b></span>}
                       <span>已釋出名額 <b>{policyRun.data.released_cap}</b></span>
@@ -571,10 +572,11 @@ const RadarEventDetail = ({ threadId, initialPostUri, onBack, onLogoClick }) => 
                     </span>
                     {d.source === 'auto_verification' && <span className={styles.auditChip}>自動查證</span>}
                     {d.policy_version === 'live_policy_v2_bluesky_local' && d.action === 'soft' && <span className={styles.auditChip}>舊版規則：未查證也可能建議限制</span>}
+                    {d.policy_version === 'live_policy_v3_evidence_gated' && d.verification_status === 'checked' && <span className={styles.auditChip}>舊版規則：查證對象可能是同事件另一則</span>}
                     <p className={styles.verifySummary}>
                       第 {d.checkpoint_minutes} 分鐘 checkpoint
                       {d.action !== 'deferred_not_scoreable' && <>
-                        {d.verification_status !== 'not_checked' && <>・信心 {Math.round(d.confidence * 100)}%</>}
+                        {d.action !== 'insufficient_evidence' && d.verification_status !== 'not_checked' && <>・信心 {Math.round(d.confidence * 100)}%</>}
                         {d.scorer_id && d.ranking_score != null && <> ・排序分數 {Number(d.ranking_score).toFixed(2)}（未校準，僅供同一時間點相對排序）</>}
                         {d.scorer_id && <> ・此時間點模型：{d.evaluation_status === 'reproduced_exploratory_study' ? '探索性評估過' : '尚未評估'}</>}
                         {!d.scorer_id && d.predicted_reach != null && <> ・舊版 RF（PHEME 模型）當時輸出：+{Math.round(d.predicted_reach)}（未在 Bluesky 上校準）</>}

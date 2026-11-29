@@ -230,7 +230,7 @@ class LocalAsyncTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_manual_ignores_old_and_scheduler_cache_rows(self):
         thread = fake_thread()
-        key = radar._verify_cache_key(str(thread.id))
+        key = radar._claim_text_and_key(thread, str(thread.id), thread.representative_uri)[1]
         verification = {"results": {key: {"credibility": "likely_false", "confidence": 0.95}}, "checked_now": []}
         for old_report in ({"policy_version": "old", "source": "manual_live_policy_mvp"},
                            {"policy_version": "live_policy_v2_bluesky_local", "source": "scheduler_policy"}):
@@ -317,7 +317,8 @@ class LocalAsyncTest(unittest.IsolatedAsyncioTestCase):
         with (patch.object(intervention_agent.local_live, "score_thread", return_value=score()) as scorer,
               patch.object(intervention_agent, "_call_ollama", new=AsyncMock(return_value=verdict)) as llm):
             result = await intervention_agent.run_intervention_review(Session(), "synthetic", raw_tree(),
-                                                                       NOW - timedelta(minutes=11), 11.0)
+                                                                       NOW - timedelta(minutes=11), 11.0,
+                                                                       verification_cache_key="synthetic-key")
         self.assertEqual([10], result["checkpoints_reviewed"])
         scorer.assert_called_once()
         self.assertEqual(10, scorer.call_args.args[2])

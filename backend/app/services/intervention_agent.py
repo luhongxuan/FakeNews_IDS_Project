@@ -5,7 +5,6 @@ tool receives the local Bluesky ranking score at the current checkpoint only.
 """
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
 import os
@@ -21,7 +20,6 @@ from app.models.schema import InterventionDecision, VerificationReport
 from app.services import intervention_policy
 from app.services.intervention_model import CHECKPOINT_QUOTAS
 from app.services import bluesky_local_runtime as local_live
-from app.services.verification_agent import VERIFICATION_PROMPT_VERSION
 from app.services.verification_agent import run_verification as _default_run_verification
 from app.services.verification_inflight_lock import VerificationInFlightLock
 
@@ -150,19 +148,7 @@ def _run_rf_tool(thread_json: dict, root_created_at, thread_age_minutes: float, 
     return local_live.score_thread(thread_json, root_created_at, current)
 
 
-def _verify_cache_key(thread_id: str) -> str:
-    # Must match app/routers/radar.py's _verify_cache_key exactly -- both
-    # derive the same VerificationReport row for a given radar thread.
-    # Duplicated rather than imported to avoid a radar.py <-> this module
-    # circular import (radar.py calls into this module to run the agent).
-    # VERIFICATION_PROMPT_VERSION folded in for the same reason as
-    # verification_agent.py's own docstring on that constant explains --
-    # bumping it invalidates every VerificationReport produced under a
-    # since-fixed reasoning prompt, on both sides of this duplication.
-    return "radar_" + hashlib.sha256(f"{VERIFICATION_PROMPT_VERSION}|{thread_id}".encode("utf-8")).hexdigest()[:24]
-
-
-def _run_verification_status_tool(db: Session, thread_id: str) -> dict:
+def _run_verification_status_tool(db: Session, verification_cache_key: str) -> dict:
     """Deliberately has no bare "verified: true/false" boolean -- earlier
     it did, and testing (replaying this agent against PHEME's own
     ground-truth veracity labels) caught the small local LLM reading
@@ -173,7 +159,7 @@ def _run_verification_status_tool(db: Session, thread_id: str) -> dict:
     using the same likely_true/disputed/likely_false/unverified vocabulary
     verification_agent.py already produces, has no such ambiguity.
     """
-    report = db.query(VerificationReport).filter_by(thread_id=_verify_cache_key(thread_id)).first()
+    report = db.query(VerificationReport).filter_by(thread_id=verification_cache_key).first()
     if not report:
         return {"credibility": "unverified", "confidence": 0.0, "summary": "No verification has been run yet for this thread."}
     data = report.report_jsonb or {}
@@ -191,7 +177,7 @@ def _run_verification_status_tool(db: Session, thread_id: str) -> dict:
 CONFIRMED_TRUE_CONFIDENCE = 0.7
 
 
-def is_confirmed_true(db: Session, thread_id: str) -> bool:
+def is_confirmed_true(db: Session, verification_cache_key: str) -> bool:
     """Hard, server-enforced gate: a thread confirmed true above
     CONFIRMED_TRUE_CONFIDENCE is never a valid intervention target, full
     stop -- this project only intervenes on rumours (PHEME's sense: claims
@@ -202,7 +188,7 @@ def is_confirmed_true(db: Session, thread_id: str) -> bool:
     candidate is even shown to the agent, so a confirmed-true thread can
     physically never consume one of the scarce intervention slots.
     """
-    status = _run_verification_status_tool(db, thread_id)
+    status = _run_verification_status_tool(db, verification_cache_key)
     return status.get("credibility") == "likely_true" and (status.get("confidence") or 0) >= CONFIRMED_TRUE_CONFIDENCE
 
 
@@ -233,7 +219,7 @@ get_verification_status_for = _run_verification_status_tool
 
 
 async def run_intervention_review(db: Session, thread_id: str, thread_json: dict, root_created_at,
-                                  thread_age_minutes: float) -> dict:
+                                  thread_age_minutes: float, *, verification_cache_key: str) -> dict:
     """Review one fetched raw thread; the caller persists the recommendation."""
     initial_checkpoint = local_live.checkpoint_for_elapsed(thread_age_minutes * 60)
     if initial_checkpoint is None:
@@ -287,7 +273,7 @@ async def run_intervention_review(db: Session, thread_id: str, thread_json: dict
                 if name == "get_rf_prediction":
                     tool_result = initial_result
                 elif name == "get_verification_status":
-                    tool_result = _run_verification_status_tool(db, thread_id)
+                    tool_result = _run_verification_status_tool(db, verification_cache_key)
                 elif name == "get_budget_state":
                     checkpoint_minutes = arguments.get("checkpoint_minutes")
                     if not isinstance(checkpoint_minutes, int):
