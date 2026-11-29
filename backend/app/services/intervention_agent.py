@@ -1,28 +1,7 @@
-"""Intervention-decision agent.
+"""Single-post LLM review and verification-cache helpers for live radar.
 
-Where verification_agent.py decides "is this claim true", this agent
-decides "how urgently does this thread's *propagation* need attention, and
-is it even eligible for one of our limited intervention slots". Two modes:
-
-- run_intervention_review: single-thread triage, used by the on-demand
-  "review this one now" endpoint. Independent per-thread judgment.
-- run_batch_selection: the scheduler's real mode. A fixed number of
-  intervention slots exist per checkpoint tier (see
-  intervention_model.CHECKPOINT_QUOTAS) and in total
-  (intervention_model.TOTAL_BUDGET) -- this is a budget-constrained
-  *selection* problem, not N independent yes/no decisions, so the agent
-  sees every eligible candidate at once and has to choose which ones are
-  worth spending scarce slots on, and say why the others didn't make the
-  cut. Threads already confirmed true never reach this agent at all --
-  see is_confirmed_true, enforced by the caller (radar.py) before this
-  module is even invoked, so an intervention can never target content
-  already known to be accurate.
-
-Both modes only ever see reply-timing/depth/text-shape features from the
-Balanced Cumulative multi-checkpoint RF (effective_models/
-pheme_multicheckpoint_rf, served via intervention_model.py) -- it has no
-idea whether content is true, satire, or already debunked. That's why
-get_verification_status exists as a separate tool/signal.
+Background selection is deterministic in the radar router. The single-post
+tool receives the local Bluesky ranking score at the current checkpoint only.
 """
 from __future__ import annotations
 
@@ -40,8 +19,8 @@ import asyncio
 
 from app.models.schema import InterventionDecision, VerificationReport
 from app.services import intervention_policy
-from app.services.intervention_features import build_cumulative_features, nearest_usable_checkpoint
-from app.services.intervention_model import CHECKPOINT_QUOTAS, predict_impact
+from app.services.intervention_model import CHECKPOINT_QUOTAS
+from app.services import bluesky_local_runtime as local_live
 from app.services.verification_agent import VERIFICATION_PROMPT_VERSION
 from app.services.verification_agent import run_verification as _default_run_verification
 from app.services.verification_inflight_lock import VerificationInFlightLock
@@ -67,24 +46,12 @@ TOOLS = [
         "function": {
             "name": "get_rf_prediction",
             "description": (
-                "Get the Balanced Cumulative multi-checkpoint Random Forest's predicted future "
-                "propagation impact for this thread, at a given checkpoint (minutes since the "
-                "source post). The model only sees reply timing/depth/text-shape features -- it "
-                "has no idea whether the content is true. Higher predicted_impact means the model "
-                "expects more future replies would be prevented by intervening now. You can call "
-                "this at more than one checkpoint (e.g. 10 and the current one) to see whether the "
-                "predicted urgency is rising or falling."
+                "Return the current checkpoint's uncalibrated Bluesky ranking score. "
+                "It uses reply structure and source-post length, knows nothing about truth, "
+                "and is comparable only with other posts at this same checkpoint. It is not "
+                "a future reply count or a preventable reply count."
             ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "checkpoint_minutes": {
-                        "type": "integer",
-                        "description": "One of 10, 20, 30, 40, 50, 60 -- must not exceed how old the thread actually is.",
-                    }
-                },
-                "required": ["checkpoint_minutes"],
-            },
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -106,7 +73,7 @@ TOOLS = [
         "function": {
             "name": "get_budget_state",
             "description": (
-                "Check how many 'escalate_now' slots are already used at a given checkpoint tier in "
+                "Check how many intervention slots are already used at a given checkpoint tier in "
                 "the last 24 hours, out of that tier's fixed quota. Use this before choosing "
                 "escalate_now if you want to know whether there is still room, versus whether the "
                 "queue for that tier is already saturated (in which case escalate_next_checkpoint may "
@@ -126,27 +93,27 @@ TOOLS = [
     },
 ]
 
-SYSTEM_PROMPT = """You are an intervention-triage assistant. You are given one live social media thread that is currently being tracked. Your job is to decide how urgently it needs human attention, combining TWO independent signals: how fast/wide it is propagating (the RF score), and whether its content is even known to be true, false, or unverified (the verification status). Do not guess at truthfulness yourself -- get_verification_status is the only legitimate source for that.
+SYSTEM_PROMPT = """You are reviewing one live social-media post for human attention. Use the verification status for content truth; the ranking model cannot determine whether a claim is true or false.
 
 Tools:
-- get_rf_prediction: a trained model's predicted future propagation-impact score at a given checkpoint (10/20/30/40/50/60 minutes since the post). Pure propagation-structure signal, blind to content. A thread already slowing down (falling predicted_impact across checkpoints) is less urgent than a rising one even at the same absolute score.
+- get_rf_prediction: the current checkpoint's uncalibrated ranking score, based on reply structure and source-post length. Compare it only with other posts at the same checkpoint. Different checkpoints use different models and their scores cannot be compared. The score is neither a future reply count nor a preventable reply count.
 - get_verification_status: whether the claim has already been fact-checked, and what was found. A thread already confirmed true, or already debunked-and-flagged, needs very different handling than one nobody has looked at.
 - get_budget_state: how saturated a checkpoint tier's escalate_now quota already is in the last 24h. Escalating when the tier is already full is less realistic than when there is clear room.
 
 Process:
-1. You will already be given one get_rf_prediction result for the thread's current (most recent usable) checkpoint. Read it.
-2. Call get_verification_status. This should almost always inform your decision -- e.g. a high RF score on an already-confirmed-true post is not an incident to escalate; a high RF score on an already-debunked post, or one still unverified, is exactly the case escalation exists for.
-3. If it would help, call get_rf_prediction again at an earlier checkpoint to see the trend, or call get_budget_state before committing to escalate_now.
+1. Read the supplied score for the current checkpoint, if scoreable.
+2. Call get_verification_status. This should inform your decision.
+3. If helpful, call get_budget_state before committing to escalate_now. get_rf_prediction can only repeat the current score.
 4. Once you have enough to decide, stop calling tools and output your verdict.
 
 Your final answer MUST be ONLY a single JSON object (no prose before or after, no markdown fences) with exactly this shape:
 {
   "action": "escalate_now" | "escalate_next_checkpoint" | "hold" | "dismiss",
   "confidence": <number between 0 and 1>,
-  "reasoning": "<2-4 sentences citing the actual tool results you saw -- RF numbers, verification status, and budget state where relevant>",
+  "reasoning": "<2-4 sentences citing the actual tool results you saw -- ranking score, verification status, and budget state where relevant>",
   "checkpoints_reviewed": [<the checkpoint_minutes values you actually saw, as integers>]
 }
-"escalate_now" = act immediately; "escalate_next_checkpoint" = worth watching, revisit at the next checkpoint; "hold" = low urgency but keep tracking; "dismiss" = no meaningful propagation signal or already resolved (e.g. confirmed true). Base this only on tool results you actually saw -- do not invent numbers or a verification verdict that was never returned."""
+"escalate_now" = act immediately; "escalate_next_checkpoint" = revisit at the next checkpoint; "hold" = keep tracking; "dismiss" = resolved or no actionable signal. Base this only on tool results actually seen. Never describe the ranking score as a count, truth judgment, or cross-checkpoint trend."""
 
 
 def _extract_json(text: str) -> dict | None:
@@ -174,24 +141,13 @@ async def _call_ollama(client: httpx.AsyncClient, messages: list[dict], use_tool
     return response.json()
 
 
-def _run_rf_tool(nodes: list[dict], thread_age_minutes: float, checkpoint_minutes: int) -> dict:
-    checkpoint_seconds = checkpoint_minutes * 60
-    if checkpoint_seconds > thread_age_minutes * 60:
-        return {"error": f"This thread is only {thread_age_minutes:.1f} minutes old -- checkpoint {checkpoint_minutes} has not happened yet."}
-    usable = nearest_usable_checkpoint(checkpoint_seconds)
-    if usable is None:
-        return {"error": "Thread is younger than the first checkpoint (10 minutes) -- not scoreable yet."}
-    features = build_cumulative_features(nodes, usable)
-    result = predict_impact(features)
-    return {
-        "checkpoint_minutes": int(usable // 60),
-        "predicted_impact": round(result["predicted_impact"], 3),
-        "predicted_log1p_impact": round(result["predicted_log1p_impact"], 3),
-        "top_features": [
-            {"feature": f["feature"], "importance": round(f["importance"], 4)}
-            for f in result["top_features"][:5]
-        ],
-    }
+def _run_rf_tool(thread_json: dict, root_created_at, thread_age_minutes: float, checkpoint_minutes: int) -> dict:
+    current = local_live.checkpoint_for_elapsed(thread_age_minutes * 60)
+    if current is None:
+        return {"scoreable": False, "reason": "No checkpoint has elapsed"}
+    if checkpoint_minutes != current:
+        return {"error": "Only the current checkpoint can be scored"}
+    return local_live.score_thread(thread_json, root_created_at, current)
 
 
 def _verify_cache_key(thread_id: str) -> str:
@@ -259,7 +215,7 @@ def _run_budget_state_tool(db: Session, checkpoint_minutes: int) -> dict:
         db.query(InterventionDecision)
         .filter(
             InterventionDecision.checkpoint_minutes == checkpoint_minutes,
-            InterventionDecision.action == "escalate_now",
+            InterventionDecision.action.in_(("escalate_now", "hard", "soft")),
             InterventionDecision.decided_at >= since,
         )
         .count()
@@ -272,24 +228,14 @@ def _run_budget_state_tool(db: Session, checkpoint_minutes: int) -> dict:
     }
 
 
-# Public aliases for radar.py's batch scheduler, which needs to compute
-# each candidate's initial RF/verification signal before building the batch
-# prompt -- same underlying logic the tools call internally, just invoked
-# directly instead of via a model tool-call.
-score_thread_at_checkpoint = _run_rf_tool
+# Verification cache access remains available to the manual and review paths.
 get_verification_status_for = _run_verification_status_tool
 
 
-async def run_intervention_review(db: Session, thread_id: str, nodes: list[dict], thread_age_minutes: float) -> dict:
-    """Run the tool-calling triage loop for one live thread; returns the
-    structured decision dict. `nodes` is bluesky_source.build_cascade_graph's
-    node list -- the caller has already fetched the thread, this agent only
-    reasons over it plus its three tools. Does not itself write to
-    InterventionDecision -- the caller (radar.py) persists the result,
-    matching how verify_radar_thread persists VerificationReport itself
-    rather than verification_agent.py doing it.
-    """
-    initial_checkpoint = nearest_usable_checkpoint(thread_age_minutes * 60)
+async def run_intervention_review(db: Session, thread_id: str, thread_json: dict, root_created_at,
+                                  thread_age_minutes: float) -> dict:
+    """Review one fetched raw thread; the caller persists the recommendation."""
+    initial_checkpoint = local_live.checkpoint_for_elapsed(thread_age_minutes * 60)
     if initial_checkpoint is None:
         return {
             "action": "hold",
@@ -301,8 +247,8 @@ async def run_intervention_review(db: Session, thread_id: str, nodes: list[dict]
         }
 
     tool_call_log: list[dict] = []
-    initial_result = _run_rf_tool(nodes, thread_age_minutes, int(initial_checkpoint // 60))
-    tool_call_log.append({"name": "get_rf_prediction", "arguments": {"checkpoint_minutes": int(initial_checkpoint // 60)}, "result": initial_result, "automatic": True})
+    initial_result = _run_rf_tool(thread_json, root_created_at, thread_age_minutes, initial_checkpoint)
+    tool_call_log.append({"name": "get_rf_prediction", "arguments": {}, "result": initial_result, "automatic": True})
 
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -310,10 +256,9 @@ async def run_intervention_review(db: Session, thread_id: str, nodes: list[dict]
             "role": "user",
             "content": (
                 f"This thread is currently {thread_age_minutes:.1f} minutes old.\n"
-                f"Automatic get_rf_prediction result at checkpoint {int(initial_checkpoint // 60)} minutes:\n"
+                f"Automatic get_rf_prediction result at checkpoint {initial_checkpoint} minutes:\n"
                 f"{json.dumps(initial_result, ensure_ascii=False)}\n\n"
-                "Call get_verification_status next. Optionally call get_rf_prediction again at an "
-                "earlier checkpoint to judge the trend, or get_budget_state before committing to "
+                "Call get_verification_status next. Optionally call get_budget_state before committing to "
                 "escalate_now. Then give your final verdict."
             ),
         },
@@ -340,11 +285,7 @@ async def run_intervention_review(db: Session, thread_id: str, nodes: list[dict]
                     except json.JSONDecodeError:
                         arguments = {}
                 if name == "get_rf_prediction":
-                    checkpoint_minutes = arguments.get("checkpoint_minutes")
-                    if not isinstance(checkpoint_minutes, int):
-                        tool_result = {"error": "checkpoint_minutes must be an integer."}
-                    else:
-                        tool_result = _run_rf_tool(nodes, thread_age_minutes, checkpoint_minutes)
+                    tool_result = initial_result
                 elif name == "get_verification_status":
                     tool_result = _run_verification_status_tool(db, thread_id)
                 elif name == "get_budget_state":
@@ -368,226 +309,15 @@ async def run_intervention_review(db: Session, thread_id: str, nodes: list[dict]
     }
     if parsed.get("action") not in {"escalate_now", "escalate_next_checkpoint", "hold", "dismiss"}:
         parsed["action"] = "hold"
+    parsed["checkpoints_reviewed"] = [initial_checkpoint]
     parsed["model"] = OLLAMA_MODEL
     parsed["tool_calls"] = tool_call_log
     return parsed
 
 
-# --- Batch, budget-constrained selection (the scheduler's real mode) -------
-
-BATCH_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "get_rf_prediction",
-            "description": (
-                "Re-check one candidate's RF-predicted future propagation reach at a different "
-                "checkpoint than the one already given, to see whether it's trending up or down."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "post_uri": {"type": "string", "description": "One of the candidate post_uris given to you -- each is its own individual discussion thread."},
-                    "checkpoint_minutes": {"type": "integer", "description": "One of 10, 20, 30, 40, 50, 60 -- must not exceed that thread's actual age."},
-                },
-                "required": ["post_uri", "checkpoint_minutes"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_verification_status",
-            "description": (
-                "Double check a candidate's verification status if you need to re-confirm it. Verification "
-                "is tracked per underlying story/event (cluster_thread_id), not per individual post, since "
-                "candidates clustered under the same cluster_thread_id are near-duplicate posts about the "
-                "same claim -- pass that candidate's cluster_thread_id, not its post_uri."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {"cluster_thread_id": {"type": "string", "description": "The cluster_thread_id of the candidate you want to check."}},
-                "required": ["cluster_thread_id"],
-            },
-        },
-    },
-]
-
-SYSTEM_PROMPT_BATCH = """You are an intervention-budget allocator. You are given a batch of live threads that all just reached the same checkpoint (a fixed number of minutes since each was posted) and are eligible for intervention. Each candidate is ONE individual discussion thread: a single post plus its own reply cascade -- not a whole clustered "event". Several candidates can belong to the same underlying story (same cluster_thread_id) if multiple people posted about it independently; each is still its own thread with its own propagation.
-
-Every candidate you see has ALREADY been screened -- none belong to a story confirmed true; that check happens before you're even called, so you will never be asked to intervene on something already known to be accurate. Everything you see is a rumour in the PHEME sense: unverified, or contested, at the time.
-
-Each candidate's verification_status.credibility is one of:
-- "likely_false": already confirmed misinformation. This is the CLEAREST case FOR escalating, not a reason to hold back -- do not confuse "not confirmed true" with "should be left alone". Spreading content already known to be false is exactly what intervention exists for.
-- "disputed": contested by evidence found so far. Also a strong case for escalating.
-- "unverified": no evidence checked yet either way. Judge mainly by predicted_reach -- this is genuinely uncertain, not a red flag by itself.
-Do not read "not verified true" as "verified false" or as a reason to be more cautious -- an unresolved or confirmed-false claim is never a reason to escalate LESS than an otherwise-similar candidate.
-
-You have a HARD LIMIT: only a fixed number of intervention slots ("escalate_now") are available right now, given to you as remaining_budget. You must not select more candidates for escalate_now than that number. If there are more good candidates than slots, prioritize by predicted_reach (higher = more future propagation this specific thread will produce if left alone) and by credibility per the ordering above (likely_false/disputed candidates outrank unverified ones at similar predicted_reach).
-
-Each candidate already includes: post_uri (its identity), cluster_thread_id (which underlying story it belongs to), predicted_reach (from the RF, at the current checkpoint), and verification_status -- this information is already complete and current; you do NOT need to call a tool to confirm it. Only call get_rf_prediction or get_verification_status for a candidate when you have a SPECIFIC reason to doubt the given number (e.g. checking a trend across checkpoints), and even then for at most one or two candidates, never as a routine re-check of everyone in the batch -- with dozens of candidates per call, spending your limited turns re-confirming information you already have means you never reach a final answer at all, which is worse than deciding from what you were given. Prefer deciding directly from the candidate list every time.
-
-Your final answer MUST be ONLY a single JSON object (no prose before or after, no markdown fences):
-{
-  "decisions": [
-    {"post_uri": "<id>", "action": "escalate_now" | "escalate_next_checkpoint" | "hold", "confidence": <0-1>, "reasoning": "<1-3 sentences, cite the actual predicted_reach and verification status you saw>"},
-    ...
-  ]
-}
-You MUST include exactly one entry per candidate given to you, in any order. Do not invent a post_uri that wasn't given to you. Do not select more than remaining_budget candidates for escalate_now."""
-
-
-def _run_rf_tool_for(nodes_by_post: dict[str, list[dict]], ages_by_post: dict[str, float], post_uri: str, checkpoint_minutes: int) -> dict:
-    nodes = nodes_by_post.get(post_uri)
-    age = ages_by_post.get(post_uri)
-    if nodes is None or age is None:
-        return {"error": f"Unknown post_uri '{post_uri}'."}
-    return _run_rf_tool(nodes, age, checkpoint_minutes)
-
-
-async def run_batch_selection(
-    db: Session,
-    candidates: list[dict],
-    checkpoint_minutes: int,
-    remaining_budget: int,
-) -> dict:
-    """Budget-constrained selection across every eligible candidate at one
-    checkpoint tier. Each candidate is ONE individual discussion thread
-    (one post + its own reply cascade), keyed by post_uri -- NOT one
-    clustered event. Several candidates can share the same
-    cluster_thread_id if independent posts about the same story are all
-    due for review in the same tick; each still gets scored and decided on
-    its own propagation, since a post's own reply cascade is what actually
-    determines its reach, not its cluster's.
-
-    `candidates` items: {post_uri, cluster_thread_id, nodes, age_minutes,
-    initial_rf, verification} -- nodes/age_minutes/initial_rf already
-    computed by the caller (radar.py) so this function doesn't re-fetch
-    Bluesky itself; verification is already-confirmed-true filtered out by
-    the caller via is_confirmed_true before this is called.
-
-    Returns {"decisions": [...one per candidate, keyed by post_uri...],
-    "model", "tool_calls"}. Server-side validated: if the model selects
-    more than remaining_budget for escalate_now, only the
-    highest-confidence ones are kept and the rest are downgraded to
-    escalate_next_checkpoint with a note -- an LLM ignoring the stated
-    limit must not be able to blow the budget.
-    """
-    if not candidates:
-        return {"decisions": [], "model": OLLAMA_MODEL, "tool_calls": []}
-
-    nodes_by_post = {c["post_uri"]: c["nodes"] for c in candidates}
-    ages_by_post = {c["post_uri"]: c["age_minutes"] for c in candidates}
-    tool_call_log: list[dict] = []
-
-    candidate_summaries = [
-        {
-            "post_uri": c["post_uri"],
-            "cluster_thread_id": c["cluster_thread_id"],
-            "predicted_reach": c["initial_rf"].get("predicted_impact"),
-            "verification_status": c["verification"],
-        }
-        for c in candidates
-    ]
-
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT_BATCH},
-        {
-            "role": "user",
-            "content": (
-                f"Checkpoint: {checkpoint_minutes} minutes. remaining_budget: {remaining_budget}.\n"
-                f"Candidates:\n{json.dumps(candidate_summaries, ensure_ascii=False, indent=2)}\n\n"
-                "Decide now, or use the tools first if a specific candidate needs a closer look."
-            ),
-        },
-    ]
-
-    async with httpx.AsyncClient() as client:
-        final_content = None
-        for _ in range(MAX_TOOL_ITERATIONS):
-            result = await _call_ollama(client, messages, use_tools=True, tools=BATCH_TOOLS)
-            message = result.get("message", {})
-            tool_calls = message.get("tool_calls") or []
-            if not tool_calls:
-                final_content = message.get("content", "")
-                break
-            messages.append({"role": "assistant", "content": message.get("content", ""), "tool_calls": tool_calls})
-
-            for call in tool_calls:
-                function = call.get("function", {})
-                name = function.get("name", "")
-                arguments = function.get("arguments", {})
-                if isinstance(arguments, str):
-                    try:
-                        arguments = json.loads(arguments)
-                    except json.JSONDecodeError:
-                        arguments = {}
-                if name == "get_rf_prediction":
-                    post_uri_arg = arguments.get("post_uri")
-                    checkpoint_arg = arguments.get("checkpoint_minutes")
-                    if not isinstance(post_uri_arg, str) or not isinstance(checkpoint_arg, int):
-                        tool_result = {"error": "post_uri (string) and checkpoint_minutes (integer) are required."}
-                    else:
-                        tool_result = _run_rf_tool_for(nodes_by_post, ages_by_post, post_uri_arg, checkpoint_arg)
-                elif name == "get_verification_status":
-                    cluster_id_arg = arguments.get("cluster_thread_id")
-                    if not isinstance(cluster_id_arg, str):
-                        tool_result = {"error": "cluster_thread_id (string) is required."}
-                    else:
-                        tool_result = _run_verification_status_tool(db, cluster_id_arg)
-                else:
-                    tool_result = {"error": f"Unknown tool '{name}'."}
-                tool_call_log.append({"name": name, "arguments": arguments, "result": tool_result})
-                messages.append({"role": "tool", "content": json.dumps(tool_result, ensure_ascii=False)})
-        else:
-            messages.append({"role": "user", "content": "Stop calling tools now. Output only the final JSON decisions object, using the results already gathered, respecting remaining_budget."})
-            result = await _call_ollama(client, messages, use_tools=False, tools=BATCH_TOOLS)
-            final_content = result.get("message", {}).get("content", "")
-
-    candidate_uris = {c["post_uri"] for c in candidates}
-    parsed = _extract_json(final_content or "") or {}
-    raw_decisions = parsed.get("decisions") if isinstance(parsed.get("decisions"), list) else []
-
-    by_uri = {}
-    for entry in raw_decisions:
-        if not isinstance(entry, dict) or entry.get("post_uri") not in candidate_uris:
-            continue
-        by_uri[entry["post_uri"]] = entry
-
-    decisions = []
-    for c in candidates:
-        entry = by_uri.get(c["post_uri"]) or {}
-        action = entry.get("action")
-        if action not in {"escalate_now", "escalate_next_checkpoint", "hold"}:
-            action = "hold"
-        confidence = entry.get("confidence")
-        confidence = float(confidence) if isinstance(confidence, (int, float)) else 0.0
-        reasoning = entry.get("reasoning") or "Agent did not return a decision for this candidate; defaulted to hold."
-        decisions.append({
-            "post_uri": c["post_uri"],
-            "cluster_thread_id": c["cluster_thread_id"],
-            "action": action,
-            "confidence": confidence,
-            "reasoning": reasoning,
-        })
-
-    escalated = [d for d in decisions if d["action"] == "escalate_now"]
-    if len(escalated) > remaining_budget:
-        escalated.sort(key=lambda d: d["confidence"], reverse=True)
-        keep_uris = {d["post_uri"] for d in escalated[:remaining_budget]}
-        for d in decisions:
-            if d["action"] == "escalate_now" and d["post_uri"] not in keep_uris:
-                d["action"] = "escalate_next_checkpoint"
-                d["reasoning"] += " (Downgraded server-side: the agent selected more candidates than remaining_budget allowed.)"
-
-    return {"decisions": decisions, "model": OLLAMA_MODEL, "tool_calls": tool_call_log}
-
-
 # --- Batch evidence gathering (feeds intervention_policy.select_for_checkpoint) ---
-# run_batch_selection above still exists for the on-demand/legacy path, but
-# the new scheduler pipeline is: this function gets evidence only, then
-# intervention_policy.select_for_checkpoint (pure Python, no LLM) decides
-# who gets a slot. See intervention_policy.py's module docstring for why.
+# Scheduler selection is deterministic and reads cached evidence only.
+# This helper remains for manual verification and existing cache workflows.
 
 BATCH_VERIFICATION_SIZE = 6
 MAX_VERIFICATION_RETRIES = 1

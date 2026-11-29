@@ -85,7 +85,7 @@ async def get_post_thread(uri: str) -> dict:
     async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, timeout=15) as client:
         response = await client.get(
             f"{APPVIEW_BASE}/app.bsky.feed.getPostThread",
-            params={"uri": uri},
+            params={"uri": uri, "depth": 100, "parentHeight": 0},
         )
         response.raise_for_status()
     return response.json()

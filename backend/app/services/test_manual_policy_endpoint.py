@@ -92,15 +92,17 @@ class ManualPolicyEndpointSmokeTest(unittest.TestCase):
             "checked_now": [cache_key],
         }
         rf_result = {
-            "predicted_impact": 12.0,
-            "predicted_log1p_impact": 2.56,
-            "top_features": [{"name": "reply_velocity", "value": 1.5}],
+            "scoreable": True, "ranking_score": 12.0, "scorer_id": "bluesky_local_rf",
+            "model_sha256": "synthetic_hash", "checkpoint_minutes": 30,
+            "evaluation_status": "reproduced_exploratory_study",
+            "model_inputs": {"n_other": 1.0},
         }
         run_batch_verification_mock = AsyncMock(return_value=verification)
         with (
             patch.object(radar.bluesky_source, "get_post_thread", new=AsyncMock(return_value={"thread": {}})),
             patch.object(radar.bluesky_source, "build_cascade_graph", return_value={"nodes": [{"id": "root"}], "edges": []}),
-            patch.object(radar.intervention_agent, "score_thread_at_checkpoint", return_value=rf_result),
+            patch.object(radar.local_live, "load_model", return_value=({}, "synthetic_hash")),
+            patch.object(radar.local_live, "score_thread", return_value=rf_result),
             patch.object(radar.intervention_agent, "run_batch_verification", new=run_batch_verification_mock),
         ):
             response = asyncio.run(
@@ -125,7 +127,8 @@ class ManualPolicyEndpointSmokeTest(unittest.TestCase):
         self.assertEqual(response["action"], "hard")
         self.assertEqual(response["action_strength"], "75-100%")
         self.assertTrue(response["recommendation_only"])
-        self.assertEqual(response["predicted_reach"], 12.0)
+        self.assertEqual(response["ranking_score"], 12.0)
+        self.assertNotIn("predicted_reach", response)
         self.assertEqual(db.commit_count, 1)
         self.assertEqual(len(db.added), 1)
         self.assertEqual(db.added[0].action, "hard")

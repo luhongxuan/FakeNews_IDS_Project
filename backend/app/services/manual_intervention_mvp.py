@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from app.services import intervention_policy
 
-POLICY_VERSION = "manual_live_policy_mvp_v1"
+POLICY_VERSION = "live_policy_v2_bluesky_local"
 
 ACTION_STRENGTH = {
     "hard": "75-100%",
@@ -18,6 +18,7 @@ ACTION_STRENGTH = {
     "deferred_agent_failure": "0%",
     "deferred_inflight": "0%",
     "deferred_budget": "0%",
+    "deferred_not_scoreable": "0%",
 }
 
 
@@ -25,6 +26,7 @@ def recommendation_from_selection(
     candidate: intervention_policy.Candidate,
     selection: intervention_policy.SelectionResult,
     evidence: dict,
+    is_ambiguous_cluster: bool = False,
 ) -> dict:
     """Return one recommendation for one manually reviewed live post.
 
@@ -50,10 +52,14 @@ def recommendation_from_selection(
         if action == "hard":
             reasoning = "Reliable evidence currently refutes the claim and the post was selected under the released intervention budget."
         else:
-            reasoning = "The claim remains unresolved and the RF propagation estimate placed it within the released budget; only a reversible soft action is recommended."
+            reasoning = "The claim remains unresolved. Within the released budget, candidates are ordered by ranking score times verification risk weight; only a reversible soft action is recommended."
     else:
         action = "deferred_budget"
         reasoning = "The post is eligible, but no released intervention capacity remains at this checkpoint. Re-evaluate at a later checkpoint."
+
+    if is_ambiguous_cluster and action == "hard":
+        action = "soft"
+        reasoning += " (Downgraded from hard to soft: this cluster may contain different events.)"
 
     return {
         "policy_version": POLICY_VERSION,
