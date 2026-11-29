@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 
 from app.models.schema import InterventionDecision, RadarThread
 from app.routers import radar
-from app.routers.radar import _verify_cache_key
+from app.routers.radar import _claim_text_and_key
 
 
 class _FakeQuery:
@@ -79,28 +79,24 @@ class ManualPolicyEndpointSmokeTest(unittest.TestCase):
     def _run_with_evidence(self, evidence):
         thread = _radar_thread()
         db = _FakeSession(thread)
-        # Fixed per review (Live Radar Event Discovery V2, phase 5): manual_policy_decision
-        # now looks up verification_batch["results"] by _verify_cache_key(thread_id) (the
-        # SAME hashed key every other verification pathway in radar.py/intervention_agent.py
-        # uses -- is_confirmed_true, get_verification_status_for, the /verify endpoint),
-        # not the raw thread_id string this mock previously used. This thread has no
-        # members, so it is never ambiguous (see event_clustering_v2.is_cluster_claim_
-        # ambiguous on an empty list) -- the cluster-level key is what's actually looked up.
-        cache_key = _verify_cache_key(str(thread.id))
+        # The manual endpoint and /verify use the same event-plus-text key.
+        cache_key = _claim_text_and_key(thread, str(thread.id), thread.representative_uri)[1]
         verification = {
             "results": {cache_key: evidence},
             "checked_now": [cache_key],
         }
         rf_result = {
-            "predicted_impact": 12.0,
-            "predicted_log1p_impact": 2.56,
-            "top_features": [{"name": "reply_velocity", "value": 1.5}],
+            "scoreable": True, "ranking_score": 12.0, "scorer_id": "bluesky_local_rf",
+            "model_sha256": "synthetic_hash", "checkpoint_minutes": 30,
+            "evaluation_status": "reproduced_exploratory_study",
+            "model_inputs": {"n_other": 1.0},
         }
         run_batch_verification_mock = AsyncMock(return_value=verification)
         with (
             patch.object(radar.bluesky_source, "get_post_thread", new=AsyncMock(return_value={"thread": {}})),
             patch.object(radar.bluesky_source, "build_cascade_graph", return_value={"nodes": [{"id": "root"}], "edges": []}),
-            patch.object(radar.intervention_agent, "score_thread_at_checkpoint", return_value=rf_result),
+            patch.object(radar.local_live, "load_model", return_value=({}, "synthetic_hash")),
+            patch.object(radar.local_live, "score_thread", return_value=rf_result),
             patch.object(radar.intervention_agent, "run_batch_verification", new=run_batch_verification_mock),
         ):
             response = asyncio.run(
@@ -108,9 +104,7 @@ class ManualPolicyEndpointSmokeTest(unittest.TestCase):
                     str(thread.id), thread.representative_uri, False, db,
                 )
             )
-        # Regression check for the actual bug fix: run_batch_verification must be called
-        # with the SAME hashed cluster_thread_id every other verification pathway uses,
-        # never the raw thread_id.
+        # The verifier must receive the same text-derived key as the other paths.
         called_input = run_batch_verification_mock.call_args.args[1]
         self.assertEqual(cache_key, called_input[0]["cluster_thread_id"])
         return response, db
@@ -120,12 +114,14 @@ class ManualPolicyEndpointSmokeTest(unittest.TestCase):
             "credibility": "likely_false",
             "confidence": 0.95,
             "summary": "Reliable evidence directly refutes the claim.",
+            "evidence": [{"stance": "refutes", "url": "u"}],
         })
 
         self.assertEqual(response["action"], "hard")
         self.assertEqual(response["action_strength"], "75-100%")
         self.assertTrue(response["recommendation_only"])
-        self.assertEqual(response["predicted_reach"], 12.0)
+        self.assertEqual(response["ranking_score"], 12.0)
+        self.assertNotIn("predicted_reach", response)
         self.assertEqual(db.commit_count, 1)
         self.assertEqual(len(db.added), 1)
         self.assertEqual(db.added[0].action, "hard")

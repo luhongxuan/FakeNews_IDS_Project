@@ -1,5 +1,5 @@
-"""First real end-to-end smoke of the RF -> verify -> select pipeline for
-ONE candidate. Uses a real local RF prediction (synthetic cascade input,
+"""Manual integration smoke of the local ranker -> verify -> select pipeline for
+ONE candidate. Uses a real local RF ranking score (synthetic cascade input,
 since there is no live radar thread for this claim -- NOT a real
 propagation measurement), a REAL verification_agent.run_verification call
 (real web search + real local Ollama), the real intervention_policy
@@ -40,7 +40,7 @@ load_dotenv(BACKEND / ".env")
 from app.database import SessionLocal
 from app.models.schema import VerificationReport
 from app.services import intervention_agent, intervention_policy, verification_agent
-from app.services.intervention_features import build_cumulative_features
+from app.services import bluesky_local_runtime as local_live
 
 STARTED_AT = datetime.now(timezone.utc).isoformat()
 
@@ -52,22 +52,23 @@ CHECKPOINT_MINUTES = 10
 
 # Synthetic cascade -- a placeholder engagement shape (1 source post + 4
 # replies within the first 10 minutes), NOT this claim's real propagation.
-# See module docstring: this is what makes the RF number "real" (a genuine
-# model call) but not meaningful as a propagation forecast for this specific
-# claim.
-SYNTHETIC_NODES = [
-    {"id": "source", "is_source": True, "offset_sec": 0, "parent_id": None, "text": CLAIM_TEXT, "depth": 0},
-    {"id": "r1", "is_source": False, "offset_sec": 90, "parent_id": "source", "text": "Is this confirmed?", "depth": 1},
-    {"id": "r2", "is_source": False, "offset_sec": 210, "parent_id": "source", "text": "Saw this on the news too.", "depth": 1},
-    {"id": "r3", "is_source": False, "offset_sec": 340, "parent_id": "r1", "text": "Yes, WHO announced it.", "depth": 2},
-    {"id": "r4", "is_source": False, "offset_sec": 480, "parent_id": "source", "text": "About time.", "depth": 1},
-]
+# See module docstring: this is a genuine model call but not a meaningful
+# ranking comparison for this specific claim.
+SYNTHETIC_START = datetime(2023, 5, 5, tzinfo=timezone.utc)
+SYNTHETIC_THREAD = {"thread": {
+    "post": {"record": {"text": CLAIM_TEXT}, "author": {"did": "synthetic_source"}},
+    "replies": [
+        {"post": {"record": {"createdAt": "2023-05-05T00:01:30+00:00"}, "author": {"did": "synthetic_a"}},
+         "replies": [{"post": {"record": {"createdAt": "2023-05-05T00:05:40+00:00"}, "author": {"did": "synthetic_c"}}}]},
+        {"post": {"record": {"createdAt": "2023-05-05T00:03:30+00:00"}, "author": {"did": "synthetic_b"}}},
+        {"post": {"record": {"createdAt": "2023-05-05T00:08:00+00:00"}, "author": {"did": "synthetic_d"}}},
+    ]}}
 
 
 async def main() -> dict:
-    print("[1/5] Computing real local RF prediction from synthetic cascade input", flush=True)
-    rf_result = intervention_agent._run_rf_tool(SYNTHETIC_NODES, thread_age_minutes=CHECKPOINT_MINUTES, checkpoint_minutes=CHECKPOINT_MINUTES)
-    print(f"      predicted_impact={rf_result.get('predicted_impact')}", flush=True)
+    print("[1/5] Computing local ranking score from synthetic thread input", flush=True)
+    rf_result = local_live.score_thread(SYNTHETIC_THREAD, SYNTHETIC_START, CHECKPOINT_MINUTES)
+    print(f"      ranking_score={rf_result.get('ranking_score')}", flush=True)
 
     print("[2/5] Real verification (live web search + local Ollama) -- this is the first real network/LLM call in this pipeline", flush=True)
     db = SessionLocal()
@@ -92,7 +93,7 @@ async def main() -> dict:
     candidate = intervention_policy.Candidate(
         post_uri="e2e_smoke_post_1",
         cluster_thread_id=TEST_KEY,
-        predicted_impact=float(rf_result.get("predicted_impact") or 0.0),
+        predicted_impact=float(rf_result.get("ranking_score") or 0.0),
         credibility=evidence["credibility"],
         confidence=evidence["confidence"],
         evidence_reasoning=evidence.get("summary") or "",
@@ -150,7 +151,7 @@ async def main() -> dict:
 if __name__ == "__main__":
     outcome = asyncio.run(main())
     completed_at = datetime.now(timezone.utc).isoformat()
-    out_dir = Path(__file__).resolve().parents[3] / "effective_models" / "pheme_multicheckpoint_rf" / "experiments" / (
+    out_dir = Path(__file__).resolve().parents[3] / "effective_models" / "bluesky_local_rf" / "experiments" / (
         datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_e2e_smoke_single_candidate"
     )
     out_dir.mkdir(parents=True, exist_ok=True)

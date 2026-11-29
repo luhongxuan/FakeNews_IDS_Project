@@ -12,6 +12,7 @@ from app.routers import verification
 from app.routers import ws_events
 from app.routers import factcheck
 from app.routers import radar
+from app.services import auto_verification
 
 Base.metadata.create_all(bind=engine)
 
@@ -40,6 +41,7 @@ async def _start_background_jobs():
     # any single request. See radar.run_intervention_scheduler_forever for
     # why this can't just piggyback on a request like _maybe_ingest does.
     asyncio.create_task(radar.run_intervention_scheduler_forever())
+    asyncio.create_task(auto_verification.run_auto_verification_forever())
 
 @app.get("/")
 def root():
