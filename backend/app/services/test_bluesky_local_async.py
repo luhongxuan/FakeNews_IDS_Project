@@ -265,9 +265,11 @@ class LocalAsyncTest(unittest.IsolatedAsyncioTestCase):
         thread = fake_thread()
         db = Session(thread)
         items = [(name, NOW) for name in ("a", "b", "c")]
-        scores = {"a": score(12.0), "b": score(20.0), "c": {"scoreable": False, "reason": "No observable reply at checkpoint"}}
-        reports = {"a": {"credibility": "likely_false", "confidence": 0.95},
-                   "b": {"credibility": "unverified", "confidence": 0.0}}
+        scores = {"a": score(12.0), "b": score(15.0), "c": {"scoreable": False, "reason": "No observable reply at checkpoint"}}
+        reports = {"a": {"credibility": "likely_false", "confidence": 0.95,
+                         "evidence": [{"stance": "refutes", "url": "u"}]},
+                   "b": {"credibility": "disputed", "confidence": 0.95,
+                         "evidence": [{"stance": "refutes", "url": "u"}]}}
         def cached(_thread, _thread_id, uri, _created): return ("synthetic", None, uri, False)
         def score_for(_json, _created, _checkpoint): return scores[_json["synthetic_uri"]]
         async def fetch(uri): return {"synthetic_uri": uri, **raw_tree()}
@@ -297,7 +299,7 @@ class LocalAsyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"a": "hard", "b": "deferred_budget", "c": "deferred_not_scoreable"},
                          {row.post_uri: row.action for row in db.added})
         self.assertEqual(12.0, next(row.report_jsonb["priority"] for row in db.added if row.post_uri == "a"))
-        self.assertEqual(10.0, next(row.report_jsonb["priority"] for row in db.added if row.post_uri == "b"))
+        self.assertEqual(11.25, next(row.report_jsonb["priority"] for row in db.added if row.post_uri == "b"))
         self.assertFalse(any(marker in json.dumps(row.report_jsonb) for marker in (ROOT_ID, REPLY_ID) for row in db.added))
 
     async def test_graph_payload_unchanged(self):
@@ -344,7 +346,8 @@ class LocalAsyncTest(unittest.IsolatedAsyncioTestCase):
         thread = fake_thread()
         db = Session(thread)
         key = "per_post_synthetic"
-        cached = SimpleNamespace(report_jsonb={"credibility": "likely_false", "confidence": 0.95})
+        cached = SimpleNamespace(report_jsonb={"credibility": "likely_false", "confidence": 0.95,
+                                               "evidence": [{"stance": "refutes", "url": "u"}]})
         def query(model):
             if model is VerificationReport: return Query(first=cached)
             return Session.query(db, model)

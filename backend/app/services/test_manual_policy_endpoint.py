@@ -122,6 +122,7 @@ class ManualPolicyEndpointSmokeTest(unittest.TestCase):
             "credibility": "likely_false",
             "confidence": 0.95,
             "summary": "Reliable evidence directly refutes the claim.",
+            "evidence": [{"stance": "refutes", "url": "u"}],
         })
 
         self.assertEqual(response["action"], "hard")

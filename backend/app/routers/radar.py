@@ -506,7 +506,9 @@ async def manual_policy_decision(
     if not rf_result["scoreable"]:
         report = {**rf_result, "policy_version": manual_intervention_mvp.POLICY_VERSION,
                   "source": "manual_live_policy_mvp", "auto": False,
-                  "recommendation_only": True, "observation_cutoff_seconds": checkpoint_seconds}
+                  "recommendation_only": True, "observation_cutoff_seconds": checkpoint_seconds,
+                  "verification_status": "not_checked", "has_refuting_evidence": False,
+                  "retrieval_empty": False, "verification_trigger": "none"}
         row = InterventionDecision(
             thread_id=thread_id, post_uri=target_uri, checkpoint_minutes=checkpoint_minutes,
             action="deferred_not_scoreable", confidence=0.0, reasoning=rf_result["reason"], report_jsonb=report)
@@ -561,11 +563,13 @@ async def manual_policy_decision(
         evidence_reasoning=evidence.get("summary") or "",
     )
     selection = intervention_policy.select_for_checkpoint(
-        [candidate], checkpoint_minutes, already_intervened_count,
+        [candidate] if manual_intervention_mvp.eligible_for_selection(candidate, evidence) else [],
+        checkpoint_minutes, already_intervened_count,
         intervention_model.TOTAL_BUDGET,
     )
     recommendation = manual_intervention_mvp.recommendation_from_selection(
         candidate, selection, evidence, is_ambiguous_cluster,
+        "cache" if evidence.get("from_cache") else "manual",
     )
     release_cap = intervention_policy.released_cap(
         checkpoint_minutes, intervention_model.TOTAL_BUDGET,
@@ -664,6 +668,10 @@ def list_intervention_decisions(
                 "evaluation_status": (row.report_jsonb or {}).get("evaluation_status"),
                 "source": (row.report_jsonb or {}).get("source"),
                 "policy_version": (row.report_jsonb or {}).get("policy_version"),
+                "verification_status": (row.report_jsonb or {}).get("verification_status"),
+                "retrieval_empty": (row.report_jsonb or {}).get("retrieval_empty"),
+                "has_refuting_evidence": (row.report_jsonb or {}).get("has_refuting_evidence"),
+                "verification_trigger": (row.report_jsonb or {}).get("verification_trigger"),
                 "action_strength": (row.report_jsonb or {}).get("action_strength"),
                 "effective_credibility": (row.report_jsonb or {}).get("effective_credibility"),
                 "priority": (row.report_jsonb or {}).get("priority"),
@@ -880,6 +888,8 @@ async def _review_due_threads_tick() -> None:
                             "policy_version": manual_intervention_mvp.POLICY_VERSION,
                             "source": "scheduler_policy", "auto": True,
                             "verification": {"credibility": "unverified", "confidence": 0.0},
+                            "verification_status": "not_checked", "has_refuting_evidence": False,
+                            "retrieval_empty": False, "verification_trigger": "none",
                             "verification_cache_key": cache_key, "priority": None,
                             "risk_weight": None, "released_cap": cap,
                             "already_intervened_count": already_count,
@@ -890,21 +900,26 @@ async def _review_due_threads_tick() -> None:
                     continue
                 cached = db.query(VerificationReport).filter_by(thread_id=cache_key).first()
                 data = (cached.report_jsonb or {}) if cached else {}
-                evidence = {"credibility": data.get("credibility") or "unverified",
-                            "confidence": data.get("confidence") or 0.0,
-                            "summary": data.get("summary"), "from_cache": bool(cached)}
+                evidence = ({"credibility": data.get("credibility") or "unverified",
+                             "confidence": data.get("confidence") or 0.0,
+                             "summary": data.get("summary"), "from_cache": True,
+                             "evidence": data.get("evidence"),
+                             "tool_calls": data.get("tool_calls")}) if cached else None
                 candidate = intervention_policy.Candidate(
                     post_uri, str(thread.id), result["ranking_score"],
-                    evidence["credibility"], evidence["confidence"])
+                    evidence["credibility"] if evidence else "unverified",
+                    evidence["confidence"] if evidence else 0.0)
                 candidates.append(candidate)
                 by_uri[post_uri] = (result, evidence, cache_key, ambiguous)
 
             selection = intervention_policy.select_for_checkpoint(
-                candidates, checkpoint_minutes, already_count, intervention_model.TOTAL_BUDGET)
+                [candidate for candidate in candidates if manual_intervention_mvp.eligible_for_selection(
+                    candidate, by_uri[candidate.post_uri][1])],
+                checkpoint_minutes, already_count, intervention_model.TOTAL_BUDGET)
             for candidate in candidates:
                 result, evidence, cache_key, ambiguous = by_uri[candidate.post_uri]
                 recommendation = manual_intervention_mvp.recommendation_from_selection(
-                    candidate, selection, evidence, ambiguous)
+                    candidate, selection, evidence, ambiguous, "cache" if evidence else "none")
                 db.add(InterventionDecision(
                     thread_id=str(thread.id),
                     post_uri=candidate.post_uri,

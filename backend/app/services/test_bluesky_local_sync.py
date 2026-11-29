@@ -125,7 +125,8 @@ class LocalSyncTest(unittest.TestCase):
     def test_ambiguous_downgrade_is_shared(self):
         c = intervention_policy.Candidate("post", "event", 8.0, "likely_false", 0.9)
         selection = intervention_policy.select_for_checkpoint([c], 10, 0, 50)
-        result = manual_intervention_mvp.recommendation_from_selection(c, selection, {}, True)
+        result = manual_intervention_mvp.recommendation_from_selection(
+            c, selection, {"evidence": [{"stance": "refutes", "url": "u"}]}, True)
         self.assertEqual("soft", result["action"])
         self.assertEqual(manual_intervention_mvp.ACTION_STRENGTH["soft"], result["action_strength"])
 
