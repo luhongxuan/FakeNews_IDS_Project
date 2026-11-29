@@ -1,0 +1,43 @@
+{
+  "scorer_id": "bluesky_local_rf",
+  "source_run": "20261127_083251_094507_full",
+  "source_run_record_sha256": "9cf0784969987da6325029f155d26a1506cdfa14ab6c959f4dc56054d85a0f59",
+  "versions": {
+    "python": "3.13.5",
+    "scikit_learn": "1.9.0",
+    "numpy": "2.5.1",
+    "joblib": "1.5.3"
+  },
+  "models": {
+    "10": {
+      "filename": "bluesky_local_rf_T10.joblib",
+      "sha256": "5ce003ac5fa942d867fa1394d7f6358fb4ba494998b841e32f8c1e658e8b25da",
+      "evaluation_status": "reproduced_exploratory_study"
+    },
+    "20": {
+      "filename": "bluesky_local_rf_T20.joblib",
+      "sha256": "2c8625c46f4b35d726e6aa6b67d0f9e0bb3a0491e4611e910caad317b1a95ee2",
+      "evaluation_status": "not_evaluated"
+    },
+    "30": {
+      "filename": "bluesky_local_rf_T30.joblib",
+      "sha256": "57cbfc374f1408e9188f44dd72b26f6afd7c6f20e158627b5459591bc9c22ec4",
+      "evaluation_status": "reproduced_exploratory_study"
+    },
+    "40": {
+      "filename": "bluesky_local_rf_T40.joblib",
+      "sha256": "37a509c79522eb58e14696b3383e60b5e618cba05aa837a1db185e5d0755a744",
+      "evaluation_status": "not_evaluated"
+    },
+    "50": {
+      "filename": "bluesky_local_rf_T50.joblib",
+      "sha256": "eb98a3bfcc5a925db3412ebe2272e7563be1993f1d8d3b594d170a0fbd1eb450",
+      "evaluation_status": "not_evaluated"
+    },
+    "60": {
+      "filename": "bluesky_local_rf_T60.joblib",
+      "sha256": "457a49a318eac85907dd5600c4afd2d898d39ee6ff2e5be8a90b229b0d0ebfb0",
+      "evaluation_status": "not_evaluated"
+    }
+  }
+}
