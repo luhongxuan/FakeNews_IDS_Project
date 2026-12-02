@@ -14,7 +14,7 @@ from app.database import get_db
 from app.models.schema import VerificationReport
 from app.routers.intervention import _pheme_base
 from app.services.pheme_cascade import load_source_date, load_source_preview
-from app.services.verification_agent import OLLAMA_MODEL, run_verification
+from app.services.verification_agent import MODEL_NAME, run_verification
 from app.services import verification_progress
 
 router = APIRouter()
@@ -73,7 +73,7 @@ async def run_thread_verification(
     except httpx.ConnectError as error:
         raise HTTPException(
             status_code=503,
-            detail=f"Could not reach the local Ollama server (model={OLLAMA_MODEL}). Is `ollama serve` running?",
+            detail=f"Could not reach the local Ollama server (model={MODEL_NAME}). Is `ollama serve` running?",
         ) from error
     except httpx.HTTPStatusError as error:
         raise HTTPException(status_code=502, detail=f"Ollama returned an error: {error}") from error
@@ -81,9 +81,9 @@ async def run_thread_verification(
     existing = db.query(VerificationReport).filter_by(thread_id=thread_id).first()
     if existing:
         existing.report_jsonb = report
-        existing.model_name = OLLAMA_MODEL
+        existing.model_name = MODEL_NAME
     else:
-        db.add(VerificationReport(thread_id=thread_id, event_id=event_id, model_name=OLLAMA_MODEL, report_jsonb=report))
+        db.add(VerificationReport(thread_id=thread_id, event_id=event_id, model_name=MODEL_NAME, report_jsonb=report))
     db.commit()
 
     return {**report, "cached": False, "generated_at": None}

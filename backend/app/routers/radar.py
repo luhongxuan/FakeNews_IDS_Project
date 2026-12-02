@@ -37,7 +37,7 @@ from app.services import (
 from app.services.bluesky_source import DEFAULT_KEYWORDS
 from app.services.event_clustering import assign_post_to_cluster
 from app.services.radar_event_signature import extract_event_signature
-from app.services.verification_agent import OLLAMA_MODEL, VERIFICATION_PROMPT_VERSION, run_verification
+from app.services.verification_agent import MODEL_NAME, VERIFICATION_PROMPT_VERSION, run_verification
 from app.services import bluesky_local_runtime as local_live
 
 router = APIRouter()
@@ -271,7 +271,7 @@ async def verify_radar_thread(
     except httpx.ConnectError as error:
         raise HTTPException(
             status_code=503,
-            detail=f"Could not reach the local Ollama server (model={OLLAMA_MODEL}). Is `ollama serve` running?",
+            detail=f"Could not reach the local Ollama server (model={MODEL_NAME}). Is `ollama serve` running?",
         ) from error
     except httpx.HTTPStatusError as error:
         raise HTTPException(status_code=502, detail=f"Ollama returned an error: {error}") from error
