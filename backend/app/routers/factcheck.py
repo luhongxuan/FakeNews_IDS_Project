@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.schema import VerificationReport
-from app.services.verification_agent import OLLAMA_MODEL, VERIFICATION_PROMPT_VERSION, run_verification
+from app.services.verification_agent import MODEL_NAME, VERIFICATION_PROMPT_VERSION, run_verification
 
 router = APIRouter()
 
@@ -62,7 +62,7 @@ async def factcheck(payload: FactCheckRequest, force: bool = Query(False), db: S
     except httpx.ConnectError as error:
         raise HTTPException(
             status_code=503,
-            detail=f"Could not reach the local Ollama server (model={OLLAMA_MODEL}). Is `ollama serve` running?",
+            detail=f"Could not reach the local Ollama server (model={MODEL_NAME}). Is `ollama serve` running?",
         ) from error
     except httpx.HTTPStatusError as error:
         raise HTTPException(status_code=502, detail=f"Ollama returned an error: {error}") from error
@@ -70,9 +70,9 @@ async def factcheck(payload: FactCheckRequest, force: bool = Query(False), db: S
     existing = db.query(VerificationReport).filter_by(thread_id=key).first()
     if existing:
         existing.report_jsonb = report
-        existing.model_name = OLLAMA_MODEL
+        existing.model_name = MODEL_NAME
     else:
-        db.add(VerificationReport(thread_id=key, event_id="adhoc", model_name=OLLAMA_MODEL, report_jsonb=report))
+        db.add(VerificationReport(thread_id=key, event_id="adhoc", model_name=MODEL_NAME, report_jsonb=report))
     db.commit()
 
     return {**report, "cached": False, "generated_at": None}

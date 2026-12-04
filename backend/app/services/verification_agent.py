@@ -26,6 +26,7 @@ import asyncio
 import json
 import os
 import re
+from contextvars import ContextVar
 from urllib.parse import urlparse
 
 import httpx
@@ -259,6 +260,175 @@ OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "8192"))
 OLLAMA_TEMPERATURE = float(os.getenv("OLLAMA_TEMPERATURE", "0.15"))
 
 
+LLM_PROVIDER = (os.getenv("LLM_PROVIDER") or "ollama").strip().lower()
+ANTHROPIC_API_BASE = (os.getenv("ANTHROPIC_API_BASE") or "https://api.anthropic.com").rstrip("/")
+GEMINI_API_BASE = (os.getenv("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
+REMOTE_DEFAULT_MODELS = {"anthropic": "claude-haiku-5-5", "gemini": "gemini-2.5-flash"}
+REMOTE_KEY_VARS = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY"}
+REMOTE_MODEL = os.getenv("LLM_MODEL") or REMOTE_DEFAULT_MODELS.get(LLM_PROVIDER, "")
+ANTHROPIC_MODEL = REMOTE_MODEL
+ANTHROPIC_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS") or "1500")
+MODEL_NAME = REMOTE_MODEL if LLM_PROVIDER in REMOTE_KEY_VARS else OLLAMA_MODEL
+
+
+def _remote_llm_allowed() -> bool:
+    key_var = REMOTE_KEY_VARS.get(LLM_PROVIDER)
+    return bool(key_var) and os.getenv("ALLOW_REMOTE_LLM") == "1" and bool(os.getenv(key_var))
+
+
+def _to_anthropic_messages(messages: list[dict]) -> tuple[str, list[dict]]:
+    """Ollama-style chat history -> (system text, Anthropic messages). Tool ids are paired by order."""
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    result: list[dict] = []
+    pending_ids: list[str] = []
+    counter = 0
+    for message in messages:
+        role = message["role"]
+        if role == "system":
+            continue
+        if role == "assistant":
+            blocks = []
+            if message.get("content"):
+                blocks.append({"type": "text", "text": message["content"]})
+            pending_ids = []
+            for call in message.get("tool_calls") or []:
+                function = call.get("function", {})
+                arguments = function.get("arguments", {})
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments)
+                    except json.JSONDecodeError:
+                        arguments = {}
+                counter += 1
+                tool_id = f"toolu_{counter:04d}"
+                pending_ids.append(tool_id)
+                blocks.append({"type": "tool_use", "id": tool_id, "name": function.get("name", ""), "input": arguments})
+            result.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
+        elif role == "tool":
+            block = {"type": "tool_result", "tool_use_id": pending_ids.pop(0) if pending_ids else "toolu_unknown",
+                     "content": message["content"]}
+            if result and result[-1]["role"] == "user" and isinstance(result[-1]["content"], list) \
+                    and result[-1]["content"] and result[-1]["content"][0].get("type") == "tool_result":
+                result[-1]["content"].append(block)
+            else:
+                result.append({"role": "user", "content": [block]})
+        else:
+            if result and result[-1]["role"] == "user":
+                previous = result[-1]["content"]
+                if isinstance(previous, str):
+                    previous = [{"type": "text", "text": previous}]
+                result[-1]["content"] = previous + [{"type": "text", "text": message["content"]}]
+            else:
+                result.append({"role": "user", "content": message["content"]})
+    return system, result
+
+
+def _from_anthropic_response(data: dict) -> dict:
+    text_parts, calls = [], []
+    for block in data.get("content", []):
+        if block.get("type") == "text":
+            text_parts.append(block.get("text", ""))
+        elif block.get("type") == "tool_use":
+            calls.append({"function": {"name": block.get("name", ""), "arguments": block.get("input", {})}})
+    message = {"role": "assistant", "content": "".join(text_parts)}
+    if calls:
+        message["tool_calls"] = calls
+    return {"message": message}
+
+
+async def _call_anthropic(client: httpx.AsyncClient, messages: list[dict], use_tools: bool) -> dict:
+    if not _remote_llm_allowed():
+        raise RuntimeError("Remote LLM is not enabled: set LLM_PROVIDER=anthropic, ALLOW_REMOTE_LLM=1 and ANTHROPIC_API_KEY.")
+    system, converted = _to_anthropic_messages(messages)
+    payload = {"model": ANTHROPIC_MODEL, "max_tokens": ANTHROPIC_MAX_TOKENS, "temperature": OLLAMA_TEMPERATURE,
+               "system": system, "messages": converted}
+    if use_tools:
+        payload["tools"] = [{"name": item["function"]["name"], "description": item["function"]["description"],
+                             "input_schema": item["function"]["parameters"]} for item in TOOLS]
+    response = await client.post(
+        f"{ANTHROPIC_API_BASE}/v1/messages", json=payload, timeout=REQUEST_TIMEOUT,
+        headers={"x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01"})
+    response.raise_for_status()
+    return _from_anthropic_response(response.json())
+
+
+def _to_openai_messages(messages: list[dict]) -> list[dict]:
+    result: list[dict] = []
+    pending_ids: list[str] = []
+    counter = 0
+    for message in messages:
+        if message["role"] == "assistant" and message.get("tool_calls"):
+            pending_ids = []
+            calls = []
+            for call in message["tool_calls"]:
+                function = call.get("function", {})
+                arguments = function.get("arguments", {})
+                counter += 1
+                tool_id = call.get("id") or f"call_{counter:04d}"
+                pending_ids.append(tool_id)
+                entry = {"id": tool_id, "type": "function", "function": {
+                    "name": function.get("name", ""),
+                    "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)}}
+                if call.get("extra_content"):
+                    entry["extra_content"] = call["extra_content"]
+                calls.append(entry)
+            result.append({"role": "assistant", "content": message.get("content") or None, "tool_calls": calls})
+        elif message["role"] == "tool":
+            result.append({"role": "tool", "tool_call_id": pending_ids.pop(0) if pending_ids else "call_unknown",
+                           "content": message["content"]})
+        else:
+            result.append({"role": message["role"], "content": message["content"]})
+    return result
+
+
+def _from_openai_response(data: dict) -> dict:
+    message = (data.get("choices") or [{}])[0].get("message", {})
+    out = {"role": "assistant", "content": message.get("content") or ""}
+    calls = []
+    for call in message.get("tool_calls") or []:
+        function = call.get("function", {})
+        arguments = function.get("arguments", {})
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments) if arguments.strip() else {}
+            except json.JSONDecodeError:
+                arguments = {}
+        entry = {"id": call.get("id"), "function": {"name": function.get("name", ""), "arguments": arguments}}
+        if call.get("extra_content"):
+            entry["extra_content"] = call["extra_content"]
+        calls.append(entry)
+    if calls:
+        out["tool_calls"] = calls
+    return {"message": out}
+
+
+async def _call_gemini(client: httpx.AsyncClient, messages: list[dict], use_tools: bool) -> dict:
+    if not _remote_llm_allowed() or LLM_PROVIDER != "gemini":
+        raise RuntimeError("Remote LLM is not enabled: set LLM_PROVIDER=gemini, ALLOW_REMOTE_LLM=1 and GEMINI_API_KEY.")
+    payload = {"model": REMOTE_MODEL, "messages": _to_openai_messages(messages), "max_tokens": ANTHROPIC_MAX_TOKENS,
+               "temperature": OLLAMA_TEMPERATURE}
+    if use_tools:
+        payload["tools"] = TOOLS
+    response = await client.post(f"{GEMINI_API_BASE}/chat/completions", json=payload, timeout=REQUEST_TIMEOUT,
+                                 headers={"Authorization": f"Bearer {os.environ['GEMINI_API_KEY']}"})
+    response.raise_for_status()
+    return _from_openai_response(response.json())
+
+
+# Bluesky (event_id "radar") text must never leave this machine, whatever LLM_PROVIDER says.
+_FORCE_LOCAL: ContextVar[bool] = ContextVar("verification_force_local", default=False)
+
+
+async def _call_llm(client: httpx.AsyncClient, messages: list[dict], use_tools: bool) -> dict:
+    if _FORCE_LOCAL.get():
+        return await _call_ollama(client, messages, use_tools)
+    if LLM_PROVIDER == "anthropic":
+        return await _call_anthropic(client, messages, use_tools)
+    if LLM_PROVIDER == "gemini":
+        return await _call_gemini(client, messages, use_tools)
+    return await _call_ollama(client, messages, use_tools)
+
+
 async def _call_ollama(client: httpx.AsyncClient, messages: list[dict], use_tools: bool) -> dict:
     payload = {
         "model": OLLAMA_MODEL, "stream": False, "messages": messages,
@@ -358,6 +528,7 @@ async def run_verification(
 async def _run_verification_inner(
     db: Session, thread_id: str, event_id: str, claim_text: str, post_date: str | None, progress_id: str | None,
 ) -> dict:
+    _FORCE_LOCAL.set(event_id == "radar")
     date_note = f" (posted on {post_date})" if post_date else ""
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -440,7 +611,7 @@ async def _run_verification_inner(
     async with httpx.AsyncClient(follow_redirects=True) as client:
         final_content = None
         for _ in range(MAX_TOOL_ITERATIONS):
-            result = await _call_ollama(client, messages, use_tools=True)
+            result = await _call_llm(client, messages, use_tools=True)
             message = result.get("message", {})
             tool_calls = message.get("tool_calls") or []
             if not tool_calls:
@@ -501,7 +672,7 @@ async def _run_verification_inner(
         else:
             # Ran out of iterations still calling tools; force a final answer without tools.
             messages.append({"role": "user", "content": "Stop searching now. Output only the final JSON verdict as specified, using the evidence already gathered."})
-            result = await _call_ollama(client, messages, use_tools=False)
+            result = await _call_llm(client, messages, use_tools=False)
             final_content = result.get("message", {}).get("content", "")
 
     parsed = _extract_json(final_content or "") or {
@@ -527,6 +698,6 @@ async def _run_verification_inner(
             "or all searches returned nothing usable). " + str(parsed.get("summary", ""))
         ).strip()
     parsed["queries_used"] = queries_used
-    parsed["model"] = OLLAMA_MODEL
+    parsed["model"] = OLLAMA_MODEL if _FORCE_LOCAL.get() else MODEL_NAME
     parsed["tool_calls"] = tool_call_log
     return parsed

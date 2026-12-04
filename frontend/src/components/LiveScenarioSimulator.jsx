@@ -18,7 +18,7 @@ import { cascadeStylesheet, cascadeLayout } from './graphConfig';
 const TICK_MS = 400; // 真實時間；每個 tick 依 speed 推進模擬時鐘
 const CHECKPOINTS_SECONDS = [600, 1200, 1800, 2400, 3000, 3600]; // 10/20/30/40/50/60 分鐘
 const POST_EVENT_HORIZON_SECONDS = 3600; // 最後一則 thread 抵達後，再多跑 1 小時才算模擬結束（沒設時數上限時的預設）
-const SPEED_OPTIONS = [1, 5, 30, 60];
+const SPEED_OPTIONS = [1, 5, 30, 60, 300, 600];
 const DURATION_PRESET_HOURS = [1, 2, 3, 6, 12, null]; // null = 跑到真實事件自然結束
 
 function riskLabel(score) {
@@ -47,6 +47,9 @@ const LiveScenarioSimulator = ({ eventId, onBack, onLogoClick }) => {
   const [manifestError, setManifestError] = useState(null);
 
   const [running, setRunning] = useState(false);
+  // 自動查證輪詢是在固定間隔的 interval 裡執行，讀 state 會拿到舊值，所以另外用 ref 記錄目前是否在播放。
+  const runningRef = useRef(false);
+  runningRef.current = running;
   const [speed, setSpeed] = useState(1);
   const [simTime, setSimTime] = useState(0); // 模擬事件時鐘，秒，從事件最早那則 source 起算
   const tickRef = useRef(null);
@@ -248,6 +251,8 @@ const LiveScenarioSimulator = ({ eventId, onBack, onLogoClick }) => {
     const MAX_CONCURRENT_AUTO_VERIFY = 1;
     const AUTO_VERIFY_POLL_MS = 3000;
     const tick = () => {
+      // 暫停時不再發出新的自動查證（已在進行中的那一則會自己跑完）。
+      if (!runningRef.current) return;
       const all = Object.values(itemsRef.current);
       const inFlight = all.filter((it) => it.verifying).length;
       const slots = MAX_CONCURRENT_AUTO_VERIFY - inFlight;
@@ -615,7 +620,8 @@ const ThreadCascadeGraph = ({ item }) => {
         text: node.text,
         offsetSec: node.offset_sec,
         isSource: node.is_source,
-        observed: node.observed_by_cutoff,
+        // 不分 30 分鐘前後。只有「介入之後才出現、已被攔下」的節點標成紅色。
+        observed: true,
         blocked: realizedBlocked.has(node.id),
       },
     }));
@@ -686,18 +692,15 @@ const ThreadCascadeGraph = ({ item }) => {
               {selectedNode.isSource
                 ? '這是傳播鏈的起點'
                 : selectedNode.offsetSec != null
-                  ? `發文後 ${Math.round(selectedNode.offsetSec / 60)} 分鐘回覆${selectedNode.observed ? '（在 30 分鐘觀察窗內）' : '（30 分鐘之後，真實歷史資料）'}`
+                  ? `發文後 ${Math.round(selectedNode.offsetSec / 60)} 分鐘回覆`
                   : '時間資訊不明'}
-              {selectedNode.blocked && ' ・已阻擋（模擬時間已解鎖的反事實節點）'}
             </div>
           </div>
         )}
       </div>
       <div className={styles.cascadeGraphLegend}>
         <span><i className={styles.legendDotSource} />來源</span>
-        <span><i className={styles.legendDotObserved} />已觀察</span>
-        <span><i className={styles.legendDotUnobserved} />截止後才出現（真實歷史）</span>
-        {item.decision === 'blocked' && <span><i className={styles.legendDotBlocked} />已阻擋（模擬時間已解鎖）</span>}
+        <span><i className={styles.legendDotObserved} />回覆</span>
         <span className={styles.cascadeGraphHint}>點節點看內容</span>
       </div>
     </div>

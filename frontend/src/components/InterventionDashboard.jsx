@@ -21,6 +21,8 @@ const InterventionDashboard = ({ eventId, onBack, onLogoClick, onProfileNav, onG
   const [intervening, setIntervening] = useState(false);
   const [interventionError, setInterventionError] = useState(null);
 
+  const [datasetLabel, setDatasetLabel] = useState(null);
+  const [datasetLabelError, setDatasetLabelError] = useState(null);
   const [verification, setVerification] = useState(null);
   const [verifying, setVerifying] = useState(false);
   const [checkingVerification, setCheckingVerification] = useState(false);
@@ -55,6 +57,18 @@ const InterventionDashboard = ({ eventId, onBack, onLogoClick, onProfileNav, onG
   }, [eventId]);
 
   useEffect(() => () => stopProgressPolling(), []);
+
+  // PHEME 原始標註：只用來事後對照顯示，不進模型、不影響排序或決策。
+  useEffect(() => {
+    setDatasetLabel(null); setDatasetLabelError(null);
+    if (!eventId || !selectedThreadId) return undefined;
+    const controller = new AbortController();
+    fetch(`/api/threads/${selectedThreadId}/dataset_label?event_id=${eventId}`, { signal: controller.signal })
+      .then((res) => { if (!res.ok) throw new Error(res.status === 404 ? '此貼文串沒有標註' : `HTTP ${res.status}`); return res.json(); })
+      .then(setDatasetLabel)
+      .catch((error) => { if (error.name !== 'AbortError') setDatasetLabelError(error.message); });
+    return () => controller.abort();
+  }, [eventId, selectedThreadId]);
 
   const selectThread = (threadId) => {
     cascadeRequestRef.current?.abort();
@@ -129,6 +143,14 @@ const InterventionDashboard = ({ eventId, onBack, onLogoClick, onProfileNav, onG
     likely_false: '證據傾向反駁', unverified: '尚無足夠證據',
   };
 
+  const DATASET_VERDICT = {
+    false: { text: '資料集標為：假（謠言被證實為假）', cred: 'likely_false' },
+    true: { text: '資料集標為：真（謠言被證實為真）', cred: 'likely_true' },
+    unverified: { text: '資料集標為：未證實', cred: 'unverified' },
+    unknown: { text: '資料集標籤不明確', cred: 'unverified' },
+  };
+  const DATASET_POSITION = { against: '反駁', for: '支持', neutral: '中立', unknown: '未標註' };
+
   const TOOL_NAME_LABEL = {
     search_web: '🌐 一般網頁搜尋', search_news: '📰 新聞搜尋', search_fact_checks: '✅ 查核資料庫搜尋',
     fetch_article: '📄 讀取全文',
@@ -151,14 +173,16 @@ const InterventionDashboard = ({ eventId, onBack, onLogoClick, onProfileNav, onG
         text: node.text,
         offset_sec: node.offset_sec,
         isSource: node.is_source,
-        observed: node.observed_by_cutoff,
-        blocked: blockedIds.has(node.id),
+        // 不再區分 30 分鐘前後：所有節點用同一種樣式顯示。
+        observed: true,
+        // 研究回放驗證只顯示真實歷史節點，不再用紅色標出「被阻擋」的節點。
+        blocked: false,
       },
     }));
     const edgeElements = cascade.edges
       .filter((edge) => visibleIds.has(edge.source) && visibleIds.has(edge.target))
       .map((edge) => ({
-        data: { source: edge.source, target: edge.target, blockedEdge: blockedIds.has(edge.target) },
+        data: { source: edge.source, target: edge.target, blockedEdge: false },
       }));
     return [...nodeElements, ...edgeElements];
   }, [cascade, isReplayMode, blockedIds]);
@@ -302,86 +326,26 @@ const InterventionDashboard = ({ eventId, onBack, onLogoClick, onProfileNav, onG
 
               <div className={styles.verifyPanel}>
                 <div className={styles.verifyHeader}>
-                  <div className={styles.resultTitle}>查證 agent 報告（事後決策輔助，非模型輸入）</div>
-                  <button className={styles.secondaryBtn} onClick={() => runVerification(!!verification)} disabled={verifying || checkingVerification}>
-                    {verifying ? '查證中...(本機 LLM 推理，可能需要數十秒)' : checkingVerification ? '確認快取中...' : verification ? '重新查證' : '產生查證報告'}
-                  </button>
+                  <div className={styles.resultTitle}>資料集標籤（PHEME 原始標註，事後對照，非模型輸入）</div>
                 </div>
-                {verificationError && <div className={styles.inlineError} role="alert">查證失敗：{verificationError}</div>}
-                {!verification && !verifying && !checkingVerification && !verificationError && (
-                  <div className={styles.verifyNoEvidence}>這則貼文還沒有查證紀錄，按上方按鈕產生。</div>
-                )}
-                {verifying && (
-                  <div className={styles.liveProgress}>
-                    <div className={styles.liveProgressHeader}>
-                      <span className={styles.livePulseDot} />
-                      Agent 正在查證・已呼叫 {liveToolCalls.length} 次工具
-                    </div>
-                    {liveToolCalls.length > 0 && (
-                      <ul className={styles.evidenceList}>
-                        {liveToolCalls.map((call, index) => (
-                          <li key={index} className={styles.evidenceItem}>
-                            <span className={styles.evidenceStance}>{TOOL_NAME_LABEL[call.name] || call.name}</span>
-                            {call.arguments?.query && <span className={styles.evidenceLink}>「{call.arguments.query}」</span>}
-                            {call.arguments?.url && <span className={styles.evidenceLink}>{call.arguments.url}</span>}
-                            <span className={styles.evidenceSource}>
-                              回傳 {call.result_count ?? 0} 筆{call.automatic && '・自動預查'}{call.repeated && '・重複呼叫'}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                )}
-                {verification && (
+                {datasetLabelError && <div className={styles.inlineError} role="alert">讀取標籤失敗：{datasetLabelError}</div>}
+                {!datasetLabel && !datasetLabelError && <div className={styles.verifyNoEvidence}>讀取中...</div>}
+                {datasetLabel && (
                   <div className={styles.verifyBody} key={selectedThreadId}>
                     <div className={styles.verifyTopRow}>
-                      <span className={`${styles.credBadge} ${styles[`cred_${verification.credibility}`] || ''}`}>
-                        {CREDIBILITY_LABEL[verification.credibility] || verification.credibility}
+                      <span className={`${styles.credBadge} ${styles[`cred_${DATASET_VERDICT[datasetLabel.verdict]?.cred || 'unverified'}`] || ''}`}>
+                        {DATASET_VERDICT[datasetLabel.verdict]?.text || '標籤不明'}
                       </span>
-                      <span className={styles.confidenceText}>信心程度 {Math.round((verification.confidence || 0) * 100)}%</span>
-                      {verification.cached && <span className={styles.cachedTag}>（已快取，{verification.generated_at ? new Date(verification.generated_at).toLocaleString() : ''}）</span>}
+                      <span className={styles.confidenceText}>{datasetLabel.is_rumour === 'rumour' ? '資料集歸類為謠言串' : '資料集歸類為非謠言'}</span>
                     </div>
-                    <div className={styles.verifySummary}>{verification.summary}</div>
-                    {verification.queries_used?.length > 0 && (
-                      <div className={styles.verifyQueries}>搜尋關鍵字：{verification.queries_used.join('、')}</div>
-                    )}
-                    {verification.evidence?.length > 0 ? (
-                      <ul className={styles.evidenceList}>
-                        {verification.evidence.map((item, index) => (
-                          <li key={index} className={styles.evidenceItem}>
-                            <span className={styles.evidenceStance}>{item.stance || '-'}</span>
-                            <a href={item.url} target="_blank" rel="noreferrer" className={styles.evidenceLink}>{item.title || item.url}</a>
-                            <span className={styles.evidenceSource}>{item.source}{item.date ? ` · ${item.date}` : ''}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <div className={styles.verifyNoEvidence}>沒有找到可引用的獨立證據。</div>
-                    )}
-                    {/* 查完不代表過程就不重要了 -- 跑的時候即時看到的那份工具呼叫
-                        紀錄，查完後仍原封不動留在這裡（收合展示，不佔版面），而
-                        不是像 liveProgress 那樣跑完就清掉。用同一個 report_jsonb
-                        裡本來就有的 tool_calls，不需要另外呼叫。 */}
-                    {verification.tool_calls?.length > 0 && (
-                      <details className={styles.processTrace}>
-                        <summary className={styles.processTraceSummary}>
-                          🔎 查證過程（{verification.model || '本機模型'}・{verification.tool_calls.length} 次工具呼叫）
-                        </summary>
-                        <ul className={styles.evidenceList}>
-                          {verification.tool_calls.map((call, index) => (
-                            <li key={index} className={styles.evidenceItem}>
-                              <span className={styles.evidenceStance}>{TOOL_NAME_LABEL[call.name] || call.name}</span>
-                              {call.arguments?.query && <span className={styles.evidenceLink}>「{call.arguments.query}」</span>}
-                              {call.arguments?.url && <span className={styles.evidenceLink}>{call.arguments.url}</span>}
-                              <span className={styles.evidenceSource}>
-                                回傳 {call.result_count ?? 0} 筆{call.automatic && '・自動預查'}{call.repeated && '・重複呼叫'}
-                              </span>
-                            </li>
-                          ))}
-                        </ul>
-                      </details>
-                    )}
+                    {datasetLabel.rumour_claim && <div className={styles.verifySummary}>謠言內容：{datasetLabel.rumour_claim}</div>}
+                    <div className={styles.verifyQueries}>
+                      標註者附的參考連結：{Object.keys(datasetLabel.link_positions || {}).length === 0 ? '無'
+                        : Object.entries(datasetLabel.link_positions).map(([k, v]) => `${DATASET_POSITION[k] || k} ${v} 則`).join('、')}
+                    </div>
+                    <div className={styles.verifyNoEvidence}>
+                      這是資料集對「整個謠言」的標註，同串中澄清或否認該謠言的貼文也會繼承同一個標籤，所以不代表這一則貼文本身的真假。
+                    </div>
                   </div>
                 )}
               </div>

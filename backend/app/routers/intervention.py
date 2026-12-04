@@ -21,7 +21,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 
 from app.services import model_scores, pheme_replay
-from app.services.pheme_cascade import load_cascade, load_source_preview
+from app.services.pheme_cascade import load_cascade, load_dataset_label, load_source_preview
 
 router = APIRouter()
 
@@ -60,6 +60,16 @@ def get_cascade(thread_id: str, event_id: str = Query(...)):
         return load_cascade(base, event_id, thread_id)
     except FileNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@router.get("/api/threads/{thread_id}/dataset_label")
+def get_dataset_label(thread_id: str, event_id: str = Query(...)):
+    """PHEME's own annotation for this thread, for after-the-fact display only
+    (never a model input, never used to choose or tune anything)."""
+    label = load_dataset_label(_pheme_base(), event_id, thread_id)
+    if label is None:
+        raise HTTPException(status_code=404, detail=f"No annotation for thread {thread_id} under event {event_id}")
+    return label
 
 
 @router.get("/api/events/{event_id}/replay_manifest")
