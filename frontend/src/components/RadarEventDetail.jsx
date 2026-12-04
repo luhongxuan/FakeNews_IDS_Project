@@ -21,7 +21,13 @@ const STANCE_LABEL = {
 
 const TOOL_NAME_LABEL = {
   search_web: '🌐 一般網頁搜尋', search_news: '📰 新聞搜尋', search_fact_checks: '✅ 查核資料庫搜尋',
-  fetch_article: '📄 讀取全文', get_rf_prediction: '📈 RF 傳播分數', get_verification_status: '🗂 查詢既有查證快取',
+  fetch_article: '📄 讀取全文', get_rf_prediction: '📈 當地模型排序分數', get_verification_status: '🗂 查詢既有查證快取',
+};
+
+const MODEL_INPUT_LABEL = {
+  n_other: '其他作者回覆數', n_self: '原文作者自我回覆數', uniq_other: '其他作者人數',
+  max_depth: '最大深度', mean_depth: '平均深度', first_other_s: '首則其他作者回覆時間（秒）',
+  n_other_last5: '最近五分鐘其他作者回覆數', text_chars: '原文字數',
 };
 
 // 把 verification_agent.py／intervention_agent.py 已經算好、也已經放進 API
@@ -115,6 +121,9 @@ const INTERVENTION_ACTION_LABEL = {
   deferred_agent_failure: '查證失敗：延後決策',
   deferred_inflight: '查證進行中：延後決策',
   deferred_budget: '配額未釋出：下輪再評估',
+  deferred_not_scoreable: '資料不足，暫不評分',
+  needs_verification: '待查證',
+  insufficient_evidence: '證據不足',
 };
 
 const INTERVENTION_ACTION_CLASS = {
@@ -128,6 +137,9 @@ const INTERVENTION_ACTION_CLASS = {
   deferred_agent_failure: 'interventionDeferred',
   deferred_inflight: 'interventionDeferred',
   deferred_budget: 'interventionDeferred',
+  deferred_not_scoreable: 'interventionDeferred',
+  needs_verification: 'interventionDeferred',
+  insufficient_evidence: 'interventionDeferred',
 };
 
 const RadarEventDetail = ({ threadId, initialPostUri, onBack, onLogoClick }) => {
@@ -186,7 +198,7 @@ const RadarEventDetail = ({ threadId, initialPostUri, onBack, onLogoClick }) => 
 
   useEffect(() => {
     // Budget is scoped per event (this cluster), not shared across all
-    // events -- see backend/app/routers/radar.py's _remaining_budget.
+    // events -- see backend/app/routers/radar.py's _recent_intervened_post_uris.
     if (!threadId) return;
     const controller = new AbortController();
     fetch(`/api/radar/threads/${threadId}/budget_state`, { signal: controller.signal })
@@ -473,62 +485,79 @@ const RadarEventDetail = ({ threadId, initialPostUri, onBack, onLogoClick }) => 
               <div className={styles.block}>
                 <div className={styles.blockTitle}>🤖 真實政策決策</div>
                 <p className={styles.hintText}>
-                  按下按鈕後，這則真實貼文會使用當下回覆樹跑 RF、由 Verification Agent 取得證據，再交給 deterministic policy 產生建議。只會寫入決策紀錄，不會真的刪文或調整曝光。
+                  按下按鈕後，這則真實貼文會以截止點前的回覆樹計算當地模型排序分數，由 Verification Agent 取得證據，再交給固定規則產生建議。查證結果依事件與貼文文字分開保存。背景排程只讀查證快取。自動查證預設關閉，開啟後每輪最多新查一個快取鍵。LLM 用於手動查證、單篇覆核與自動查證。自動查證只在模型服務位址為本機時啟用。只會寫入決策紀錄，不會真的刪文或調整曝光。
                 </p>
                 <button
                   className={styles.actionBtn}
                   onClick={() => runPolicyDecision(selectedUri, !!policyRun?.data)}
                   disabled={policyRun?.loading || !selectedUri}
                 >
-                  {policyRun?.loading ? '正在執行 RF 與查證 Agent...' : policyRun?.data ? '重新產生介入建議' : '產生真實介入建議'}
+                  {policyRun?.loading ? '正在計算排序分數與查證...' : policyRun?.data ? '重新產生介入建議' : '產生真實介入建議'}
                 </button>
                 {policyRun?.error && <div className={styles.errorText}>{policyRun.error}</div>}
                 {policyRun?.loading && <LiveAgentTrace calls={liveToolCalls[selectedUri] || []} />}
                 {policyRun?.data && (
                   <div className={`${styles.resultBlock} ${styles.policyAudit}`}>
+                    {policyRun.data.action === 'deferred_not_scoreable' ? (
+                      <>
+                        <span className={`${styles.credBadge} ${styles[INTERVENTION_ACTION_CLASS[policyRun.data.action]] || ''}`}>
+                          {INTERVENTION_ACTION_LABEL[policyRun.data.action]}
+                        </span>
+                        <p className={styles.verifySummary}>第 {policyRun.data.checkpoint_minutes} 分鐘 checkpoint</p>
+                        <p className={styles.verifySummary}>截止點前沒有可觀察的回覆，未評分、未查證。</p>
+                      </>
+                    ) : (
+                    <>
                     <div className={styles.policyTopLine}>
                       <span className={`${styles.credBadge} ${styles[INTERVENTION_ACTION_CLASS[policyRun.data.action]] || ''}`}>
                         {INTERVENTION_ACTION_LABEL[policyRun.data.action] || policyRun.data.action}
                       </span>
-                      <span className={styles.auditChip}>模擬強度 {policyRun.data.action_strength}</span>
+                      {policyRun.data.action !== 'needs_verification' && <span className={styles.auditChip}>模擬強度 {policyRun.data.action_strength}</span>}
                       {policyRun.data.cached_decision && <span className={styles.auditChip}>已存決策</span>}
+                      {policyRun.data.source === 'auto_verification' && <span className={styles.auditChip}>自動查證</span>}
+                      {policyRun.data.policy_version === 'live_policy_v2_bluesky_local' && policyRun.data.action === 'soft' && <span className={styles.auditChip}>舊版規則：未查證也可能建議限制</span>}
+                      {policyRun.data.policy_version === 'live_policy_v3_evidence_gated' && policyRun.data.verification_status === 'checked' && <span className={styles.auditChip}>舊版規則：查證對象可能是同事件另一則</span>}
                     </div>
                     <div className={styles.auditGrid}>
                       <span>Checkpoint <b>{policyRun.data.checkpoint_minutes} 分鐘</b></span>
-                      <span>RF 預估 <b>+{Math.round(policyRun.data.predicted_reach || 0)}</b></span>
-                      <span>證據 <b>{CREDIBILITY_LABEL[policyRun.data.effective_credibility] || policyRun.data.effective_credibility}</b></span>
-                      <span>查證信心 <b>{Math.round((policyRun.data.verification_confidence || 0) * 100)}%</b></span>
-                      <span>Risk weight <b>{policyRun.data.risk_weight ?? '排除'}</b></span>
-                      <span>Priority <b>{policyRun.data.priority == null ? '無' : policyRun.data.priority.toFixed(2)}</b></span>
+                      {policyRun.data.scorer_id && policyRun.data.ranking_score != null && <span>排序分數 <b>{Number(policyRun.data.ranking_score).toFixed(2)}</b>（未校準，僅供同一時間點相對排序）</span>}
+                      {policyRun.data.scorer_id && <span>此時間點模型：{policyRun.data.evaluation_status === 'reproduced_exploratory_study' ? '探索性評估過' : '尚未評估'}</span>}
+                      {!policyRun.data.scorer_id && policyRun.data.predicted_reach != null && <span>舊版 RF（PHEME 模型）當時輸出：+{Math.round(policyRun.data.predicted_reach)}（未在 Bluesky 上校準）</span>}
+                      {policyRun.data.verification_status !== 'not_checked' && <span>證據 <b>{CREDIBILITY_LABEL[policyRun.data.effective_credibility] || policyRun.data.effective_credibility}</b></span>}
+                      {policyRun.data.action !== 'insufficient_evidence' && policyRun.data.verification_status !== 'not_checked' && <span>查證信心 <b>{Math.round((policyRun.data.verification_confidence || 0) * 100)}%</b></span>}
+                      {policyRun.data.verification_status !== 'not_checked' && policyRun.data.risk_weight != null && <span>Risk weight <b>{policyRun.data.risk_weight}</b></span>}
+                      {policyRun.data.verification_status !== 'not_checked' && policyRun.data.priority != null && <span>Priority <b>{policyRun.data.priority.toFixed(2)}</b></span>}
                       <span>已釋出名額 <b>{policyRun.data.released_cap}</b></span>
                       <span>本事件已用 <b>{policyRun.data.already_intervened_count}</b></span>
                     </div>
-                    <p className={styles.verifySummary}>{policyRun.data.evidence_summary || '沒有證據摘要。'}</p>
-                    <p className={styles.verifySummary}>{policyRun.data.reasoning}</p>
+                    {policyRun.data.verification_status !== 'not_checked' && policyRun.data.action !== 'insufficient_evidence' && <p className={styles.verifySummary}>{policyRun.data.evidence_summary || '沒有證據摘要。'}</p>}
+                    <p className={styles.verifySummary}>{policyRun.data.action === 'needs_verification' ? '尚未查證' : policyRun.data.action === 'insufficient_evidence' ? (policyRun.data.retrieval_empty ? '已查證，但搜尋沒有取得任何結果' : '已查證，未找到足以建議限制的反面證據') : policyRun.data.reasoning}</p>
+                    {policyRun.data.verification_status === 'checked' && <p className={styles.verifySummary}>查證結果由本機模型判斷，需人工複核。</p>}
                     <AgentTrace report={policyRun.data.verification} />
-                    {policyRun.data.rf_top_features?.length > 0 && (
+                    {policyRun.data.model_inputs && (
                       <details className={styles.agentTrace}>
-                        <summary className={styles.agentTraceSummary}>
-                          📈 RF 傳播分數・前 {policyRun.data.rf_top_features.length} 個影響最大的特徵
-                        </summary>
+                        <summary className={styles.agentTraceSummary}>模型輸入（截止點前）</summary>
                         <ul className={styles.traceList}>
-                          {policyRun.data.rf_top_features.map((f, i) => (
-                            <li key={i} className={styles.traceItem}>
-                              <span className={styles.traceToolName}>{f.name || f.feature}</span>
-                              <span className={styles.traceMeta}>值 {typeof f.value === 'number' ? f.value.toFixed(3) : f.value}</span>
-                              {f.importance != null && <span className={styles.traceMeta}>重要度 {Number(f.importance).toFixed(3)}</span>}
+                          {Object.entries(policyRun.data.model_inputs).map(([name, value]) => (
+                            <li key={name} className={styles.traceItem}>
+                              <span className={styles.traceToolName}>{MODEL_INPUT_LABEL[name] || name}</span>
+                              <span className={styles.traceMeta}>值 {Number(value).toFixed(3)}</span>
                             </li>
                           ))}
                         </ul>
                       </details>
                     )}
                     <div className={styles.recommendationNotice}>這是決策支援建議，未執行任何平台介入。</div>
+                    </>
+                    )}
                   </div>
                 )}
-                {eventBudget && (
+                {eventBudget && policyRun?.data?.action !== 'deferred_not_scoreable' && (
                   <p className={styles.hintText}>
-                    這個事件（{thread.member_count} 則貼文共用）本身的配額：過去 24 小時已用 <b>{eventBudget.total_used_last_24h}</b> / <b>{eventBudget.total_budget}</b> 則。
-                    每個事件各自有自己的配額，不會被其他不相關的事件搶走。
+                    <span>
+                      這個事件（{thread.member_count} 則貼文共用）本身的配額：過去 24 小時已用 <b>{eventBudget.total_used_last_24h}</b> / <b>{eventBudget.total_budget}</b> 則。
+                      每個事件各自有自己的配額，不會被其他不相關的事件搶走。
+                    </span>
                   </p>
                 )}
                 {interventions.loading && <div className={styles.hintText}><span className={styles.spinnerSmall} />載入中...</div>}
@@ -541,12 +570,21 @@ const RadarEventDetail = ({ threadId, initialPostUri, onBack, onLogoClick }) => 
                     <span className={`${styles.credBadge} ${styles[INTERVENTION_ACTION_CLASS[d.action]] || ''}`}>
                       {INTERVENTION_ACTION_LABEL[d.action] || d.action}
                     </span>
+                    {d.source === 'auto_verification' && <span className={styles.auditChip}>自動查證</span>}
+                    {d.policy_version === 'live_policy_v2_bluesky_local' && d.action === 'soft' && <span className={styles.auditChip}>舊版規則：未查證也可能建議限制</span>}
+                    {d.policy_version === 'live_policy_v3_evidence_gated' && d.verification_status === 'checked' && <span className={styles.auditChip}>舊版規則：查證對象可能是同事件另一則</span>}
                     <p className={styles.verifySummary}>
-                      第 {d.checkpoint_minutes} 分鐘 checkpoint・信心 {Math.round(d.confidence * 100)}%
-                      {d.predicted_reach != null && <> ・預估後續擴散 +{Math.round(d.predicted_reach)} 則</>}
-                      {d.action_strength && <> ・模擬強度 {d.action_strength}</>}
+                      第 {d.checkpoint_minutes} 分鐘 checkpoint
+                      {d.action !== 'deferred_not_scoreable' && <>
+                        {d.action !== 'insufficient_evidence' && d.verification_status !== 'not_checked' && <>・信心 {Math.round(d.confidence * 100)}%</>}
+                        {d.scorer_id && d.ranking_score != null && <> ・排序分數 {Number(d.ranking_score).toFixed(2)}（未校準，僅供同一時間點相對排序）</>}
+                        {d.scorer_id && <> ・此時間點模型：{d.evaluation_status === 'reproduced_exploratory_study' ? '探索性評估過' : '尚未評估'}</>}
+                        {!d.scorer_id && d.predicted_reach != null && <> ・舊版 RF（PHEME 模型）當時輸出：+{Math.round(d.predicted_reach)}（未在 Bluesky 上校準）</>}
+                        {d.verification_status !== 'not_checked' && d.action_strength && <> ・模擬強度 {d.action_strength}</>}
+                      </>}
                     </p>
-                    <p className={styles.verifySummary}>{d.reasoning}</p>
+                    <p className={styles.verifySummary}>{d.action === 'deferred_not_scoreable' ? '截止點前沒有可觀察的回覆，未評分、未查證。' : d.action === 'needs_verification' ? '尚未查證' : d.action === 'insufficient_evidence' ? (d.retrieval_empty ? '已查證，但搜尋沒有取得任何結果' : '已查證，未找到足以建議限制的反面證據') : d.reasoning}</p>
+                    {d.verification_status === 'checked' && <p className={styles.verifySummary}>查證結果由本機模型判斷，需人工複核。</p>}
                   </div>
                 ))}
               </div>

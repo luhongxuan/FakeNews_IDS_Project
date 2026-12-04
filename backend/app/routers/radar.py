@@ -29,7 +29,6 @@ from app.services import (
     bluesky_source,
     event_clustering_v2,
     intervention_agent,
-    intervention_features,
     intervention_model,
     intervention_policy,
     manual_intervention_mvp,
@@ -38,7 +37,8 @@ from app.services import (
 from app.services.bluesky_source import DEFAULT_KEYWORDS
 from app.services.event_clustering import assign_post_to_cluster
 from app.services.radar_event_signature import extract_event_signature
-from app.services.verification_agent import OLLAMA_MODEL, VERIFICATION_PROMPT_VERSION, run_verification
+from app.services.verification_agent import MODEL_NAME, VERIFICATION_PROMPT_VERSION, run_verification
+from app.services import bluesky_local_runtime as local_live
 
 router = APIRouter()
 
@@ -204,13 +204,18 @@ def mark_reviewed(thread_id: str, reviewed: bool = Query(True), db: Session = De
     return _serialize(thread)
 
 
-def _verify_cache_key(thread_id: str) -> str:
+def _verify_cache_key(material: str) -> str:
     # VERIFICATION_PROMPT_VERSION folded in for the same reason as
-    # factcheck.py's _cache_key -- see that constant's docstring. Must match
-    # app/services/intervention_agent.py's own copy of this formula exactly
-    # (duplicated there, not imported, to avoid a router->service->router
-    # import cycle) -- see that copy's comment.
-    return "radar_" + hashlib.sha256(f"{VERIFICATION_PROMPT_VERSION}|{thread_id}".encode("utf-8")).hexdigest()[:24]
+    # factcheck.py's _cache_key -- see that constant's docstring.
+    return "radar_" + hashlib.sha256(f"{VERIFICATION_PROMPT_VERSION}|{material}".encode("utf-8")).hexdigest()[:24]
+
+
+def _claim_text_and_key(thread: RadarThread, thread_id: str, target_uri: str) -> tuple[str, str]:
+    """Use the selected post's exact text for both verification and its cache key."""
+    member = next((m for m in thread.members if m.get("uri") == target_uri), None)
+    claim_text = (member or {}).get("text") or thread.representative_text
+    text_hash = hashlib.sha256(claim_text.strip().encode("utf-8")).hexdigest()
+    return claim_text, _verify_cache_key(f"{thread_id}:text:{text_hash}")
 
 
 def _verification_context(thread: RadarThread, thread_id: str, target_uri: str, created_at) -> tuple[str, str | None, str, bool]:
@@ -219,32 +224,15 @@ def _verification_context(thread: RadarThread, thread_id: str, target_uri: str, 
     manual_policy_decision so both ALWAYS check the exact same evidence for
     the exact same claim.
 
-    Before this existed, the two panels disagreed constantly: this plain
-    /verify endpoint always checked thread.representative_text (the whole
-    cluster's representative post, which may not even be the post on
-    screen) with NO post_date, while manual_policy_decision checked the
-    SPECIFIC selected post's own text with its real post_date. post_date
-    matters a lot, not just for bookkeeping -- run_verification anchors its
-    search queries to that year (see _heuristic_query's docstring); without
-    it, an ambiguous/old-sounding claim (e.g. one that name-drops a JFK-era
-    figure) tends to pull up unrelated historical search results and the
-    agent lands on "insufficient evidence", where the date-anchored search
-    used by manual_policy_decision correctly finds the real, recent story
-    and confidently refutes. Two different inputs to the same underlying
-    agent, hashed into two different cache keys, will keep disagreeing no
-    matter how good the agent is -- the fix is to stop asking it two
-    different questions, not to make the model more consistent.
+    Verification text and key come from _claim_text_and_key, so callers can
+    request both without computing the ambiguity flag. The date anchors
+    searches but does not affect the key.
     """
-    member = next((m for m in thread.members if m.get("uri") == target_uri), None)
-    claim_text = (member or {}).get("text") or thread.representative_text
+    claim_text, cache_key = _claim_text_and_key(thread, thread_id, target_uri)
     post_date = created_at.strftime("%Y-%m-%d") if created_at else None
-    # Same ambiguous-cluster guard as manual_policy_decision (see its own
-    # comment) -- an ambiguous cluster's posts must never share one cache
-    # key, or one post's evidence could silently "verify" a different post's
-    # claim.
+    # Ambiguity still downgrades hard to soft; it no longer changes the key.
     member_signatures = [extract_event_signature(m.get("text", "")) for m in thread.members]
     is_ambiguous_cluster = event_clustering_v2.is_cluster_claim_ambiguous(member_signatures)
-    cache_key = _verify_cache_key(f"{thread_id}:{target_uri}") if is_ambiguous_cluster else _verify_cache_key(thread_id)
     return claim_text, post_date, cache_key, is_ambiguous_cluster
 
 
@@ -283,7 +271,7 @@ async def verify_radar_thread(
     except httpx.ConnectError as error:
         raise HTTPException(
             status_code=503,
-            detail=f"Could not reach the local Ollama server (model={OLLAMA_MODEL}). Is `ollama serve` running?",
+            detail=f"Could not reach the local Ollama server (model={MODEL_NAME}). Is `ollama serve` running?",
         ) from error
     except httpx.HTTPStatusError as error:
         raise HTTPException(status_code=502, detail=f"Ollama returned an error: {error}") from error
@@ -294,89 +282,69 @@ async def verify_radar_thread(
     # next_check_due_minutes/resolved fields the MVP path depends on, making it
     # treat every check as "never verified" and re-run for real again even
     # moments later. See that helper's docstring for the full story.
-    checkpoint_seconds = intervention_features.nearest_usable_checkpoint(
+    checkpoint_minutes = local_live.checkpoint_for_elapsed(
         (datetime.now(timezone.utc) - created_at).total_seconds(),
     ) if created_at else None
-    checkpoint_minutes = int(checkpoint_seconds // 60) if checkpoint_seconds is not None else 0
-    report = intervention_agent.persist_verification_check(db, key, "radar", checkpoint_minutes, True, report)
+    report = intervention_agent.persist_verification_check(db, key, "radar", checkpoint_minutes or 0, True, report)
 
     return {**report, "cached": False, "generated_at": None}
 
 
 @router.get("/api/radar/threads/{thread_id}/intervention_score")
 async def get_radar_intervention_score(thread_id: str, post_uri: str | None = Query(None), db: Session = Depends(get_db)):
-    """Balanced Cumulative RF impact score for this thread at whatever
-    checkpoint it has actually reached (10/20/30/40/50/60 minutes since the
-    post). See intervention_model.py for what the score does and doesn't
-    mean -- it's a propagation-structure signal only, blind to whether the
-    content is true.
-    """
+    """Current-checkpoint local ranking score; no truth or count prediction."""
     thread = db.query(RadarThread).filter_by(id=thread_id).first()
     if not thread:
         raise HTTPException(status_code=404, detail="Radar thread not found")
 
     target_uri, created_at = _resolve_post(thread, post_uri)
+    elapsed_seconds = (datetime.now(timezone.utc) - created_at).total_seconds() if created_at else 0
+    checkpoint_minutes = local_live.checkpoint_for_elapsed(elapsed_seconds)
+    try:
+        local_live.load_model(checkpoint_minutes or 10)
+    except local_live.LocalModelError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
     if created_at is None:
         raise HTTPException(status_code=422, detail="This post has no known creation time to measure elapsed time from")
-
-    elapsed_seconds = (datetime.now(timezone.utc) - created_at).total_seconds()
-    checkpoint = intervention_features.nearest_usable_checkpoint(elapsed_seconds)
-    if checkpoint is None:
-        return {
-            "thread_id": thread_id,
-            "post_uri": target_uri,
-            "scoreable": False,
-            "reason": "This thread is younger than the first checkpoint (10 minutes) -- not enough observation yet.",
-            "elapsed_seconds": round(elapsed_seconds),
-        }
+    if checkpoint_minutes is None:
+        return {"scoreable": False, "reason": "No checkpoint has elapsed"}
 
     try:
         thread_json = await bluesky_source.get_post_thread(target_uri)
     except httpx.HTTPError as error:
         raise HTTPException(status_code=502, detail=f"Could not fetch Bluesky thread: {error}") from error
 
-    graph = bluesky_source.build_cascade_graph(thread_json, target_uri, created_at)
-    features = intervention_features.build_cumulative_features(graph["nodes"], checkpoint)
-    result = intervention_model.predict_impact(features)
-
-    return {
-        "thread_id": thread_id,
-        "post_uri": target_uri,
-        "scoreable": True,
-        "checkpoint_seconds": checkpoint,
-        "elapsed_seconds": round(elapsed_seconds),
-        **result,
-    }
+    try:
+        return local_live.score_thread(thread_json, created_at, checkpoint_minutes)
+    except local_live.LocalModelError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
 
 
-async def _review_and_persist(db: Session, thread_id: str, target_uri: str, created_at) -> dict:
+async def _review_and_persist(db: Session, thread_id: str, target_uri: str, created_at,
+                              verification_cache_key: str) -> dict:
     """Shared by the on-demand endpoint and the background scheduler below:
     fetch the live thread, run the triage agent, persist the decision.
     """
     elapsed_minutes = (datetime.now(timezone.utc) - created_at).total_seconds() / 60
     thread_json = await bluesky_source.get_post_thread(target_uri)
-    graph = bluesky_source.build_cascade_graph(thread_json, target_uri, created_at)
-    decision = await intervention_agent.run_intervention_review(db, thread_id, graph["nodes"], elapsed_minutes)
+    decision = await intervention_agent.run_intervention_review(
+        db, thread_id, thread_json, created_at, elapsed_minutes,
+        verification_cache_key=verification_cache_key)
 
     checkpoints_reviewed = decision.get("checkpoints_reviewed") or []
     if checkpoints_reviewed:
         latest_checkpoint = max(checkpoints_reviewed)
     else:
-        usable = intervention_features.nearest_usable_checkpoint(elapsed_minutes * 60)
-        latest_checkpoint = int(usable // 60) if usable is not None else 0
+        usable = local_live.checkpoint_for_elapsed(elapsed_minutes * 60)
+        latest_checkpoint = usable if usable is not None else 0
 
-    # Surface the RF's raw score as a plain "predicted_reach" number even
-    # for the single-thread path -- pulled from its first (automatic)
-    # get_rf_prediction tool call, so the frontend can show it without a
-    # second request. See intervention_model.py for what this number
-    # actually means (predicted future reply-cascade growth, not literal
-    # impressions).
-    predicted_reach = None
+    current_score = None
     for call in decision.get("tool_calls", []):
         if call.get("name") == "get_rf_prediction" and isinstance(call.get("result"), dict):
-            predicted_reach = call["result"].get("predicted_impact")
+            current_score = call["result"]
             break
-    decision["predicted_reach"] = predicted_reach
+    if current_score:
+        decision.update(current_score)
 
     db.add(InterventionDecision(
         thread_id=thread_id,
@@ -403,18 +371,37 @@ async def review_radar_thread_intervention(thread_id: str, post_uri: str | None 
         raise HTTPException(status_code=404, detail="Radar thread not found")
 
     target_uri, created_at = _resolve_post(thread, post_uri)
+    elapsed_seconds = (datetime.now(timezone.utc) - created_at).total_seconds() if created_at else 0
+    checkpoint_minutes = local_live.checkpoint_for_elapsed(elapsed_seconds)
+    try:
+        local_live.load_model(checkpoint_minutes or 10)
+    except local_live.LocalModelError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
     if created_at is None:
         raise HTTPException(status_code=422, detail="This post has no known creation time to measure elapsed time from")
 
     try:
-        decision = await _review_and_persist(db, thread_id, target_uri, created_at)
+        _claim_text, verification_cache_key = _claim_text_and_key(thread, thread_id, target_uri)
+        decision = await _review_and_persist(db, thread_id, target_uri, created_at, verification_cache_key)
     except httpx.HTTPError as error:
         raise HTTPException(status_code=502, detail=f"Could not fetch Bluesky thread: {error}") from error
+    except local_live.LocalModelError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
 
     return {"thread_id": thread_id, "post_uri": target_uri, **decision}
 
 
-_MVP_INTERVENTION_ACTIONS = ("hard", "soft")
+_MVP_INTERVENTION_ACTIONS = ("escalate_now", "hard", "soft")
+
+
+def _recent_intervened_post_uris(db: Session, thread_id: str) -> set[str]:
+    """Distinct posts acted on in this event during the rolling 24-hour window."""
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    rows = (db.query(InterventionDecision)
+            .filter(InterventionDecision.thread_id == thread_id,
+                    InterventionDecision.action.in_(_MVP_INTERVENTION_ACTIONS),
+                    InterventionDecision.decided_at >= since).all())
+    return {row.post_uri for row in rows}
 
 
 def _manual_policy_decision_to_response(row: InterventionDecision) -> dict:
@@ -454,33 +441,27 @@ async def manual_policy_decision(
 
     target_uri, created_at = _resolve_post(thread, post_uri)
     if created_at is None:
+        try:
+            local_live.load_model(10)
+        except local_live.LocalModelError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
         raise HTTPException(status_code=422, detail="This post has no known creation time")
 
-    # Live Radar Event Discovery V2, phase 5 (decision safety): if this cluster's own
-    # members disagree on explicit location/incident-type signals, it must NOT be
-    # treated as one shared claim -- v1's clustering (event_clustering.py) never checks
-    # entity conflicts at merge time (see event_clustering_v2.py's own docstring for a
-    # real example this caught: three unrelated shootings merged into one cluster), so
-    # an ALREADY-formed cluster can still be ambiguous even though it passed the v1
-    # similarity gate. An ambiguous cluster gets its own PER-POST verification cache key
-    # (never the cluster-shared one) so this post's evidence can never be silently
-    # satisfied by, or leak into, a different real event's verification result.
-    # claim_text/post_date/verification_cache_key come from the SAME
-    # _verification_context helper the plain /verify endpoints above use --
-    # this used to compute its own copy inline (representative_text-only,
-    # no date anchor was never the issue here, but keeping two independent
-    # copies of this logic is how it drifted from /verify in the first
-    # place), so this endpoint and /verify can never again check two
-    # different claims/dates for what looks like the same post on screen.
+    # The same context helper serves this endpoint and plain /verify. The
+    # ambiguity flag only downgrades a hard action; it cannot change the key.
     claim_text, post_date, verification_cache_key, is_ambiguous_cluster = _verification_context(
         thread, thread_id, target_uri, created_at,
     )
 
     elapsed_seconds = (datetime.now(timezone.utc) - created_at).total_seconds()
-    checkpoint_seconds = intervention_features.nearest_usable_checkpoint(elapsed_seconds)
-    if checkpoint_seconds is None:
+    checkpoint_minutes = local_live.checkpoint_for_elapsed(elapsed_seconds)
+    try:
+        local_live.load_model(checkpoint_minutes or 10)
+    except local_live.LocalModelError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if checkpoint_minutes is None:
         raise HTTPException(status_code=422, detail="This post is younger than the first 10-minute checkpoint")
-    checkpoint_minutes = int(checkpoint_seconds // 60)
+    checkpoint_seconds = checkpoint_minutes * 60
 
     latest = (
         db.query(InterventionDecision)
@@ -488,30 +469,35 @@ async def manual_policy_decision(
         .order_by(InterventionDecision.decided_at.desc())
         .first()
     )
-    if latest and (latest.report_jsonb or {}).get("policy_version") == manual_intervention_mvp.POLICY_VERSION and not force:
+    if (latest and (latest.report_jsonb or {}).get("policy_version") == manual_intervention_mvp.POLICY_VERSION
+            and (latest.report_jsonb or {}).get("source") == "manual_live_policy_mvp" and not force):
         return {**_manual_policy_decision_to_response(latest), "cached_decision": True}
 
     try:
         thread_json = await bluesky_source.get_post_thread(target_uri)
     except httpx.HTTPError as error:
         raise HTTPException(status_code=502, detail=f"Could not fetch Bluesky thread: {error}") from error
-    graph = bluesky_source.build_cascade_graph(thread_json, target_uri, created_at)
-    rf_result = intervention_agent.score_thread_at_checkpoint(
-        graph["nodes"], elapsed_seconds / 60, checkpoint_minutes,
-    )
-    predicted_impact = max(float(rf_result.get("predicted_impact") or 0.0), 0.0)
+    try:
+        rf_result = local_live.score_thread(thread_json, created_at, checkpoint_minutes)
+    except local_live.LocalModelError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if not rf_result["scoreable"]:
+        report = {**rf_result, "policy_version": manual_intervention_mvp.POLICY_VERSION,
+                  "source": "manual_live_policy_mvp", "auto": False,
+                  "recommendation_only": True, "observation_cutoff_seconds": checkpoint_seconds,
+                  "verification_status": "not_checked", "has_refuting_evidence": False,
+                  "retrieval_empty": False, "verification_trigger": "none"}
+        row = InterventionDecision(
+            thread_id=thread_id, post_uri=target_uri, checkpoint_minutes=checkpoint_minutes,
+            action="deferred_not_scoreable", confidence=0.0, reasoning=rf_result["reason"], report_jsonb=report)
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return {**_manual_policy_decision_to_response(row), "cached_decision": False}
+    ranking_score = rf_result["ranking_score"]
 
-    # Fixed per review (Live Radar Event Discovery V2, phase 5): this endpoint used to
-    # pass the RAW `thread_id` here as cluster_thread_id, so run_batch_verification would
-    # read/write VerificationReport.thread_id=<raw UUID> -- a DIFFERENT key from every
-    # other verification pathway in this file (get_radar_verification/verify_radar_thread
-    # and intervention_agent.get_verification_status_for/is_confirmed_true all key off
-    # _verify_cache_key(thread_id), a SHA256 hash). The two caches never saw each other's
-    # writes: a thread confirmed true via THIS endpoint would still show as "unverified"
-    # to is_confirmed_true's hard safety gate (and vice versa), and calling both endpoints
-    # for the same thread paid for two independent real verification calls instead of one
-    # cached one. Now uses the same _verify_cache_key(...) formula as everything else
-    # (or, for an ambiguous cluster, the per-post variant computed above).
+    # Use the same text-derived key and exact claim text as the plain /verify
+    # endpoints. An old event-wide report cannot satisfy this lookup.
     verification_input = [{
         "post_uri": target_uri,
         "cluster_thread_id": verification_cache_key,
@@ -536,47 +522,24 @@ async def manual_policy_decision(
     )
     evidence = verification_batch["results"][verification_cache_key]
 
-    since = datetime.now(timezone.utc) - timedelta(hours=24)
-    prior_rows = (
-        db.query(InterventionDecision)
-        .filter(
-            InterventionDecision.thread_id == thread_id,
-            InterventionDecision.action.in_(_MVP_INTERVENTION_ACTIONS),
-            InterventionDecision.decided_at >= since,
-        )
-        .all()
-    )
-    already_intervened_count = len({row.post_uri for row in prior_rows})
+    already_intervened_count = len(_recent_intervened_post_uris(db, thread_id))
     candidate = intervention_policy.Candidate(
         post_uri=target_uri,
         cluster_thread_id=thread_id,
-        predicted_impact=predicted_impact,
+        predicted_impact=ranking_score,
         credibility=evidence.get("credibility"),
         confidence=evidence.get("confidence"),
         evidence_reasoning=evidence.get("summary") or "",
     )
     selection = intervention_policy.select_for_checkpoint(
-        [candidate], checkpoint_minutes, already_intervened_count,
+        [candidate] if manual_intervention_mvp.eligible_for_selection(candidate, evidence) else [],
+        checkpoint_minutes, already_intervened_count,
         intervention_model.TOTAL_BUDGET,
     )
     recommendation = manual_intervention_mvp.recommendation_from_selection(
-        candidate, selection, evidence,
+        candidate, selection, evidence, is_ambiguous_cluster,
+        "cache" if evidence.get("from_cache") else "manual",
     )
-    # Phase 5 decision safety: an ambiguous cluster must never receive a "hard"
-    # (restrictive) recommendation on the strength of a claim that might not even be
-    # THIS post's own claim -- cap at "soft" and say why, rather than trusting the
-    # evidence-status alone. This is deliberately below the policy layer's own hard/soft
-    # tier decision (intervention_policy.recommendation_tier), not a replacement for it --
-    # a per-post-verified, genuinely confirmed-false post in an ambiguous cluster is still
-    # exactly what "soft" (reversible, re-checked) is for.
-    if is_ambiguous_cluster and recommendation["action"] == "hard":
-        recommendation["action"] = "soft"
-        recommendation["action_strength"] = manual_intervention_mvp.ACTION_STRENGTH["soft"]
-        recommendation["reasoning"] += (
-            " (Downgraded from hard to soft: this cluster's own members disagree on explicit "
-            "location/incident-type signals, so a single shared claim cannot be trusted for a "
-            "restrictive action -- see is_cluster_claim_ambiguous.)"
-        )
     release_cap = intervention_policy.released_cap(
         checkpoint_minutes, intervention_model.TOTAL_BUDGET,
     )
@@ -584,9 +547,7 @@ async def manual_policy_decision(
         **recommendation,
         "auto": False,
         "source": "manual_live_policy_mvp",
-        "predicted_reach": predicted_impact,
-        "predicted_log1p_impact": rf_result.get("predicted_log1p_impact"),
-        "rf_top_features": rf_result.get("top_features", []),
+        **rf_result,
         "verification": evidence,
         "verification_checked_now": verification_cache_key in verification_batch.get("checked_now", []),
         "verification_cache_key": verification_cache_key,
@@ -625,7 +586,7 @@ def list_intervention_decisions(
     auto-acted on.
 
     The intervention budget (intervention_model.TOTAL_BUDGET, rolling 24h)
-    is scoped PER EVENT -- see _remaining_budget -- not a single pool
+    is scoped PER EVENT -- not a single pool
     shared across every event, so this summary intentionally does NOT
     report one global "X remaining out of 50": that framing would imply a
     single shared budget that doesn't exist. escalated_all_time/_last_24h
@@ -651,10 +612,10 @@ def list_intervention_decisions(
     since = datetime.now(timezone.utc) - timedelta(hours=24)
     escalated_last_24h = (
         db.query(InterventionDecision)
-        .filter(InterventionDecision.action == "escalate_now", InterventionDecision.decided_at >= since)
+        .filter(InterventionDecision.action.in_(_MVP_INTERVENTION_ACTIONS), InterventionDecision.decided_at >= since)
         .count()
     )
-    escalated_all_time = db.query(InterventionDecision).filter(InterventionDecision.action == "escalate_now").count()
+    escalated_all_time = db.query(InterventionDecision).filter(InterventionDecision.action.in_(_MVP_INTERVENTION_ACTIONS)).count()
 
     return {
         "summary": {
@@ -671,7 +632,15 @@ def list_intervention_decisions(
                 "confidence": row.confidence,
                 "reasoning": row.reasoning,
                 "predicted_reach": (row.report_jsonb or {}).get("predicted_reach"),
+                "scorer_id": (row.report_jsonb or {}).get("scorer_id"),
+                "ranking_score": (row.report_jsonb or {}).get("ranking_score"),
+                "evaluation_status": (row.report_jsonb or {}).get("evaluation_status"),
+                "source": (row.report_jsonb or {}).get("source"),
                 "policy_version": (row.report_jsonb or {}).get("policy_version"),
+                "verification_status": (row.report_jsonb or {}).get("verification_status"),
+                "retrieval_empty": (row.report_jsonb or {}).get("retrieval_empty"),
+                "has_refuting_evidence": (row.report_jsonb or {}).get("has_refuting_evidence"),
+                "verification_trigger": (row.report_jsonb or {}).get("verification_trigger"),
                 "action_strength": (row.report_jsonb or {}).get("action_strength"),
                 "effective_credibility": (row.report_jsonb or {}).get("effective_credibility"),
                 "priority": (row.report_jsonb or {}).get("priority"),
@@ -687,7 +656,7 @@ def list_intervention_decisions(
 @router.get("/api/radar/threads/{thread_id}/budget_state")
 def get_radar_thread_budget_state(thread_id: str, db: Session = Depends(get_db)):
     """This event's own remaining intervention budget, scoped per event --
-    see _remaining_budget for why. Matches the original PHEME policy design
+    Matches the original PHEME policy design
     ('50 threads per eligible event', quotas [9,9,8,8,8,8] per event): an
     event's own threads compete for this event's own budget, never against
     an unrelated event's threads.
@@ -696,28 +665,14 @@ def get_radar_thread_budget_state(thread_id: str, db: Session = Depends(get_db))
     if not thread:
         raise HTTPException(status_code=404, detail="Radar thread not found")
 
-    since = datetime.now(timezone.utc) - timedelta(hours=24)
-    total_used = (
-        db.query(InterventionDecision)
-        .filter(
-            InterventionDecision.thread_id == thread_id,
-            InterventionDecision.action == "escalate_now",
-            InterventionDecision.decided_at >= since,
-        )
-        .count()
-    )
+    total_used = len(_recent_intervened_post_uris(db, thread_id))
     return {
         "thread_id": thread_id,
         "total_budget": intervention_model.TOTAL_BUDGET,
         "total_used_last_24h": total_used,
         "total_remaining": max(intervention_model.TOTAL_BUDGET - total_used, 0),
-        "checkpoint_tiers": {
-            str(checkpoint_minutes): {
-                "quota": quota,
-                "remaining": _remaining_budget(db, thread_id, checkpoint_minutes),
-            }
-            for checkpoint_minutes, quota in intervention_model.CHECKPOINT_QUOTAS.items()
-        },
+        "checkpoint_tiers": {str(minutes): intervention_policy.released_cap(minutes, intervention_model.TOTAL_BUDGET)
+                             for minutes in intervention_policy.CHECKPOINTS_MINUTES},
     }
 
 
@@ -727,44 +682,6 @@ _REVIEW_INTERVAL_SECONDS = 180
 # processed together in one batch (see _due_for_review), since the whole
 # point of the ranking is to compare threads *within* the same event.
 _REVIEW_EVENTS_PER_TICK = 3
-
-
-def _remaining_budget(db: Session, cluster_thread_id: str, checkpoint_minutes: int) -> int:
-    """The tighter of two limits, both scoped to ONE event (RadarThread
-    cluster): this checkpoint tier's own quota, and the event's overall
-    budget across every tier (intervention_model.TOTAL_BUDGET).
-
-    This mirrors the original PHEME policy exactly: "50 threads per
-    eligible event" and quotas [9,9,8,8,8,8] were always per event -- an
-    event's threads compete for that event's own budget, never against an
-    unrelated event's threads. Earlier this budget was implemented as one
-    pool shared across every event, which was wrong: a 39-thread event
-    could get starved of its own quota by an unrelated event's threads
-    happening to look more urgent in the same tick. Adapted to a rolling
-    24h window per event, instead of PHEME's single full-replay window.
-    """
-    since = datetime.now(timezone.utc) - timedelta(hours=24)
-    tier_used = (
-        db.query(InterventionDecision)
-        .filter(
-            InterventionDecision.thread_id == cluster_thread_id,
-            InterventionDecision.checkpoint_minutes == checkpoint_minutes,
-            InterventionDecision.action == "escalate_now",
-            InterventionDecision.decided_at >= since,
-        )
-        .count()
-    )
-    total_used = (
-        db.query(InterventionDecision)
-        .filter(
-            InterventionDecision.thread_id == cluster_thread_id,
-            InterventionDecision.action == "escalate_now",
-            InterventionDecision.decided_at >= since,
-        )
-        .count()
-    )
-    tier_quota = intervention_model.CHECKPOINT_QUOTAS.get(checkpoint_minutes, 0)
-    return max(min(tier_quota - tier_used, intervention_model.TOTAL_BUDGET - total_used), 0)
 
 
 def _post_velocity(member: dict, created_at) -> float:
@@ -829,51 +746,46 @@ def _due_for_review(db: Session) -> list[tuple[RadarThread, int, list[tuple[str,
     were always scoped to one event's own threads ranked against each
     other, never pooled across unrelated events. A 39-thread earthquake
     event and a 1-thread meme post are not competing for the same slots --
-    each event gets its own budget, so run_batch_selection is always
-    called once per (event, checkpoint) with only that event's own due
-    threads.
+    each event gets its own budget, so selection runs once per
+    (event, checkpoint) with only that event's own due threads.
 
     Events are prioritized by their highest-velocity due thread and capped
     to _REVIEW_EVENTS_PER_TICK per tick (each event's batch still involves
-    live Bluesky fetches plus an LLM call, unattended) -- but once an
+    live Bluesky fetches, unattended) -- but once an
     event is selected, ALL of its own due threads at that checkpoint are
     included, not an arbitrary global cap, since the ranking needs to see
     the whole competing set to mean anything.
 
-    Verification (is_confirmed_true) stays at the event level -- threads
-    clustered together are near-duplicates of the same underlying claim by
-    construction (event_clustering.py's cosine-similarity threshold), so
-    an event confirmed true makes every thread under it ineligible too.
-    Those get auto-dismissed right here with no LLM call: this project
-    only spends its limited intervention budget on rumours (PHEME's sense:
-    unverified or contested claims), never on content already confirmed
-    accurate, enforced in plain Python rather than left to the agent to
-    honor as an instruction.
+    Confirmation is checked for each post's text cache key. A confirmed-true
+    post is dismissed without an LLM call only if it has no decision yet;
+    other posts in the same event remain eligible for normal scoring.
     """
     event_groups: list[tuple[RadarThread, float, dict[int, list[tuple[str, object]]]]] = []
     for thread in db.query(RadarThread).order_by(RadarThread.last_seen_at.desc()).limit(30).all():
-        if intervention_agent.is_confirmed_true(db, str(thread.id)):
-            for post_uri, _created_at, _velocity in _member_candidates(thread):
-                already = db.query(InterventionDecision).filter_by(thread_id=str(thread.id), post_uri=post_uri).first()
-                if already:
-                    continue
-                db.add(InterventionDecision(
-                    thread_id=str(thread.id), post_uri=post_uri,
-                    checkpoint_minutes=0, action="dismiss", confidence=1.0,
-                    reasoning="Auto-dismissed without an LLM call: verification agent already confirmed this event as true, so no thread under it is eligible for intervention.",
-                    report_jsonb={"auto": True},
-                ))
-            db.commit()
-            continue
-
         by_checkpoint: dict[int, list[tuple[str, object]]] = {}
         max_velocity = 0.0
+        recently_intervened = _recent_intervened_post_uris(db, str(thread.id))
+        dismissed = False
         for post_uri, created_at, velocity in _member_candidates(thread):
-            elapsed_seconds = (datetime.now(timezone.utc) - created_at).total_seconds()
-            checkpoint_seconds = intervention_features.nearest_usable_checkpoint(elapsed_seconds)
-            if checkpoint_seconds is None:
+            _claim_text, cache_key = _claim_text_and_key(thread, str(thread.id), post_uri)
+            if intervention_agent.is_confirmed_true(db, cache_key):
+                already = db.query(InterventionDecision).filter_by(thread_id=str(thread.id), post_uri=post_uri).first()
+                if not already:
+                    db.add(InterventionDecision(
+                        thread_id=str(thread.id), post_uri=post_uri,
+                        checkpoint_minutes=0, action="dismiss", confidence=1.0,
+                        reasoning="同一段文字的查證結果有足夠信心支持此主張，無需處理。",
+                        report_jsonb={"auto": True, "policy_version": manual_intervention_mvp.POLICY_VERSION,
+                                      "verification_cache_key": cache_key},
+                    ))
+                    dismissed = True
                 continue
-            checkpoint_minutes = int(checkpoint_seconds // 60)
+            if post_uri in recently_intervened:
+                continue
+            elapsed_seconds = (datetime.now(timezone.utc) - created_at).total_seconds()
+            checkpoint_minutes = local_live.checkpoint_for_elapsed(elapsed_seconds)
+            if checkpoint_minutes is None:
+                continue
             latest = (
                 db.query(InterventionDecision)
                 .filter_by(thread_id=str(thread.id), post_uri=post_uri)
@@ -884,6 +796,9 @@ def _due_for_review(db: Session) -> list[tuple[RadarThread, int, list[tuple[str,
                 continue  # already reviewed at this or a later checkpoint
             by_checkpoint.setdefault(checkpoint_minutes, []).append((post_uri, created_at))
             max_velocity = max(max_velocity, velocity)
+
+        if dismissed:
+            db.commit()
 
         if by_checkpoint:
             event_groups.append((thread, max_velocity, by_checkpoint))
@@ -904,55 +819,86 @@ async def _review_due_threads_tick() -> None:
         if not due_groups:
             return
 
+        # _due_for_review retains its existing confirmed-true dismissal writes.
+        # After it returns, verify every required model before this tick writes
+        # any other decision, including deferred_not_scoreable.
+        try:
+            for checkpoint in {minutes for _thread, minutes, _items in due_groups}:
+                local_live.load_model(checkpoint)
+        except local_live.LocalModelError as error:
+            print(f"[intervention scheduler] skipped tick: {error}", flush=True)
+            return
+
         for thread, checkpoint_minutes, items in due_groups:
             candidates = []
+            by_uri = {}
+            recent = _recent_intervened_post_uris(db, str(thread.id))
+            already_count = len(recent)
+            cap = intervention_policy.released_cap(checkpoint_minutes, intervention_model.TOTAL_BUDGET)
             for post_uri, created_at in items:
+                if post_uri in recent:
+                    continue
                 try:
                     thread_json = await bluesky_source.get_post_thread(post_uri)
                 except httpx.HTTPError as error:
                     print(f"[intervention scheduler] skipped {post_uri} (Bluesky fetch failed: {error})")
                     continue
-                graph = bluesky_source.build_cascade_graph(thread_json, post_uri, created_at)
-                age_minutes = (datetime.now(timezone.utc) - created_at).total_seconds() / 60
-                candidates.append({
-                    "post_uri": post_uri,
-                    "cluster_thread_id": str(thread.id),
-                    "nodes": graph["nodes"],
-                    "age_minutes": age_minutes,
-                    "initial_rf": intervention_agent.score_thread_at_checkpoint(graph["nodes"], age_minutes, checkpoint_minutes),
-                    "verification": intervention_agent.get_verification_status_for(db, str(thread.id)),
-                })
-            if not candidates:
-                continue
-
-            remaining_budget = _remaining_budget(db, str(thread.id), checkpoint_minutes)
-            if remaining_budget <= 0:
-                for c in candidates:
+                result = local_live.score_thread(thread_json, created_at, checkpoint_minutes)
+                _claim, _date, cache_key, ambiguous = _verification_context(
+                    thread, str(thread.id), post_uri, created_at)
+                if not result["scoreable"]:
                     db.add(InterventionDecision(
-                        thread_id=c["cluster_thread_id"], post_uri=c["post_uri"],
-                        checkpoint_minutes=checkpoint_minutes, action="hold", confidence=0.0,
-                        reasoning="This event's budget is exhausted for this checkpoint tier (or overall) in the last 24h; deferred to the next checkpoint without spending an LLM call.",
-                        report_jsonb={"auto": True},
+                        thread_id=str(thread.id), post_uri=post_uri,
+                        checkpoint_minutes=checkpoint_minutes, action="deferred_not_scoreable", confidence=0.0,
+                        reasoning=result["reason"], report_jsonb={**result,
+                            "policy_version": manual_intervention_mvp.POLICY_VERSION,
+                            "source": "scheduler_policy", "auto": True,
+                            "verification": {"credibility": "unverified", "confidence": 0.0},
+                            "verification_status": "not_checked", "has_refuting_evidence": False,
+                            "retrieval_empty": False, "verification_trigger": "none",
+                            "verification_cache_key": cache_key, "priority": None,
+                            "risk_weight": None, "released_cap": cap,
+                            "already_intervened_count": already_count,
+                            "is_ambiguous_cluster": ambiguous,
+                            "observation_cutoff_seconds": checkpoint_minutes * 60,
+                            "recommendation_only": True},
                     ))
-                db.commit()
-                continue
+                    continue
+                cached = db.query(VerificationReport).filter_by(thread_id=cache_key).first()
+                data = (cached.report_jsonb or {}) if cached else {}
+                evidence = ({"credibility": data.get("credibility") or "unverified",
+                             "confidence": data.get("confidence") or 0.0,
+                             "summary": data.get("summary"), "from_cache": True,
+                             "evidence": data.get("evidence"),
+                             "tool_calls": data.get("tool_calls")}) if cached else None
+                candidate = intervention_policy.Candidate(
+                    post_uri, str(thread.id), result["ranking_score"],
+                    evidence["credibility"] if evidence else "unverified",
+                    evidence["confidence"] if evidence else 0.0)
+                candidates.append(candidate)
+                by_uri[post_uri] = (result, evidence, cache_key, ambiguous)
 
-            batch_result = await intervention_agent.run_batch_selection(db, candidates, checkpoint_minutes, remaining_budget)
-            cluster_by_uri = {c["post_uri"]: c["cluster_thread_id"] for c in candidates}
-            reach_by_uri = {c["post_uri"]: c["initial_rf"].get("predicted_impact") for c in candidates}
-            for decision in batch_result["decisions"]:
+            selection = intervention_policy.select_for_checkpoint(
+                [candidate for candidate in candidates if manual_intervention_mvp.eligible_for_selection(
+                    candidate, by_uri[candidate.post_uri][1])],
+                checkpoint_minutes, already_count, intervention_model.TOTAL_BUDGET)
+            for candidate in candidates:
+                result, evidence, cache_key, ambiguous = by_uri[candidate.post_uri]
+                recommendation = manual_intervention_mvp.recommendation_from_selection(
+                    candidate, selection, evidence, ambiguous, "cache" if evidence else "none")
                 db.add(InterventionDecision(
-                    thread_id=cluster_by_uri[decision["post_uri"]],
-                    post_uri=decision["post_uri"],
+                    thread_id=str(thread.id),
+                    post_uri=candidate.post_uri,
                     checkpoint_minutes=checkpoint_minutes,
-                    action=decision["action"],
-                    confidence=decision["confidence"],
-                    reasoning=decision["reasoning"],
+                    action=recommendation["action"],
+                    confidence=float(recommendation.get("verification_confidence") or 0.0),
+                    reasoning=recommendation["reasoning"],
                     report_jsonb={
-                        **decision,
-                        "predicted_reach": reach_by_uri[decision["post_uri"]],
-                        "model": batch_result["model"],
-                        "tool_calls": batch_result["tool_calls"],
+                        **recommendation, **result, "source": "scheduler_policy", "auto": True,
+                        "verification": evidence, "verification_cache_key": cache_key,
+                        "released_cap": cap, "already_intervened_count": already_count,
+                        "is_ambiguous_cluster": ambiguous,
+                        "observation_cutoff_seconds": checkpoint_minutes * 60,
                     },
                 ))
             db.commit()
@@ -962,21 +908,14 @@ async def _review_due_threads_tick() -> None:
 
 async def run_intervention_scheduler_forever() -> None:
     """Background loop, started once at app startup (see main.py). Reviews
-    a small batch of newly-checkpoint-eligible threads every
-    _REVIEW_INTERVAL_SECONDS.
-
-    Deliberately NOT folded into _maybe_ingest's request-triggered pattern:
-    that pattern is fine for ingestion (a couple of fast HTTP searches), but
-    a review involves a local-LLM tool-calling loop that can take
-    10-60+ seconds per thread -- piggybacking that onto a dashboard page
-    load would make the UI feel broken for whoever's request happened to
-    trigger it.
+    a small batch of newly-checkpoint-eligible threads every interval.
+    Selection reads cached verification only and does not call an LLM.
     """
     while True:
         try:
             await _review_due_threads_tick()
         except Exception as error:  # one bad tick must not kill the loop
-            print(f"[intervention scheduler] tick failed: {error}")
+            print(f"[intervention scheduler] tick failed: {type(error).__name__}")
         await asyncio.sleep(_REVIEW_INTERVAL_SECONDS)
 
 

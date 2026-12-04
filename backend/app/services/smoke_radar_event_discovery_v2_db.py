@@ -1,4 +1,6 @@
-"""Live Radar Event Discovery V2 -- DB smoke (validation step 6). Uses the
+"""OBSOLETE: the event-shared verification cache assumption has expired.
+
+Live Radar Event Discovery V2 -- DB smoke (validation step 6). Uses the
 REAL Postgres DB (VerificationReport / RadarThread tables), a STUB
 verify_fn (no real LLM/network call, same injection pattern as
 smoke_batch_verification_db.py), and cleans up every row it writes.
