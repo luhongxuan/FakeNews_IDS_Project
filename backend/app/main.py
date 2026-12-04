@@ -12,6 +12,7 @@ from app.routers import verification
 from app.routers import ws_events
 from app.routers import factcheck
 from app.routers import radar
+from app.routers import monitor
 from app.services import auto_verification
 
 Base.metadata.create_all(bind=engine)
@@ -34,6 +35,7 @@ app.include_router(verification.router)
 app.include_router(ws_events.router)
 app.include_router(factcheck.router)
 app.include_router(radar.router)
+app.include_router(monitor.router)
 
 @app.on_event("startup")
 async def _start_background_jobs():

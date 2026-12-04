@@ -12,6 +12,7 @@ import httpx
 from app.database import SessionLocal
 from app.models.schema import InterventionDecision, RadarThread, VerificationReport
 from app.services import bluesky_source, intervention_agent, intervention_model, intervention_policy, manual_intervention_mvp
+from app.services.monitor_state import state as monitor
 
 INTERVAL_SECONDS = 180
 BACKOFF_MINUTES = 60
@@ -225,12 +226,16 @@ async def auto_verify_tick(state: WorkerState, *, db_factory=None, probe=None, v
         payload = [{"post_uri": selected.decision.post_uri, "cluster_thread_id": selected.cache_key,
                     "claim_text": selected.claim_text, "event_id": "radar",
                     "post_date": selected.post_date, "is_high_risk": True}]
+        monitor.begin_check(str(selected.thread.id), selected.cache_key,
+                            selected.decision.checkpoint_minutes, selected.score)
         try:
             batch = await verifier(db, payload, selected.decision.checkpoint_minutes)
             report = batch.get("results", {}).get(selected.cache_key)
         except Exception as error:
             print(f"[auto verification] check failed: {type(error).__name__}", flush=True)
             report = {"credibility": "agent_failure"}
+        finally:
+            monitor.end_check()
         if report and report.get("credibility") == "deferred_inflight":
             return {"status": "inflight", "new_checks": 1, "rows": rows}
         if not report or report.get("credibility") == "agent_failure":
@@ -241,6 +246,8 @@ async def auto_verify_tick(state: WorkerState, *, db_factory=None, probe=None, v
             return {"status": "verification_failed", "new_checks": 1, "rows": rows}
         rows += _write_decisions(db, [item for item in candidates if item.cache_key == selected.cache_key],
                                  report, "cache" if report.get("from_cache") else "auto")
+        if not report.get("from_cache"):
+            monitor.checked_count += 1
         return {"status": "complete", "new_checks": 1, "rows": rows}
     finally:
         db.close()
@@ -258,9 +265,14 @@ async def run_auto_verification_forever() -> None:
         print("[auto verification] disabled: local model address required", flush=True)
         return
     print("[auto verification] enabled", flush=True)
+    monitor.enabled = True
+    monitor.worker = state
     while True:
+        monitor.begin_round()
+        status = None
         try:
-            await auto_verify_tick(state, flag=flag, api_base=api_base)
+            status = (await auto_verify_tick(state, flag=flag, api_base=api_base))["status"]
         except Exception as error:
             print(f"[auto verification] tick failed: {type(error).__name__}", flush=True)
+        monitor.finish_round(INTERVAL_SECONDS, status)
         await asyncio.sleep(INTERVAL_SECONDS)

@@ -150,3 +150,44 @@ def load_cascade(base_path: Path, event_id: str, thread_id: str) -> dict:
         "nodes": nodes,
         "edges": edges,
     }
+
+
+def load_dataset_label(base_path: Path, event_id: str, thread_id: str) -> dict | None:
+    """The dataset's own annotation for one thread (read-only, for post-hoc display).
+
+    PHEME labels the *rumour*, not the single tweet: debunking tweets in the
+    same thread inherit it, so this is a thread-level label, not a per-post truth value.
+    """
+    thread_dir = _thread_dir(base_path, event_id, thread_id)
+    if thread_dir is None:
+        return None
+    path = thread_dir / "annotation.json"
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    mis = str(data.get("misinformation", "")).strip()
+    true = str(data.get("true", "")).strip()
+    if mis == "1" and true != "1":
+        verdict = "false"
+    elif true == "1" and mis != "1":
+        verdict = "true"
+    elif mis == "0" and true == "0":
+        verdict = "unverified"
+    else:
+        verdict = "unknown"
+    positions: dict[str, int] = {}
+    for link in data.get("links") or []:
+        position = str(link.get("position") or "unknown")
+        positions[position] = positions.get(position, 0) + 1
+    return {
+        "thread_id": thread_id,
+        "event_id": event_id,
+        "is_rumour": data.get("is_rumour"),
+        "rumour_claim": data.get("category"),
+        "verdict": verdict,
+        "is_turnaround": bool(int(data.get("is_turnaround") or 0)),
+        "link_positions": positions,
+    }

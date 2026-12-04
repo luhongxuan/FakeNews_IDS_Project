@@ -157,5 +157,18 @@ class GeminiTest(unittest.TestCase):
                 asyncio.run(go())
 
 
+class RadarStaysLocalTest(unittest.TestCase):
+    def test_radar_events_never_use_remote_provider(self):
+        from unittest.mock import AsyncMock
+        with patch.object(agent, "LLM_PROVIDER", "gemini"),                 patch.object(agent, "_call_ollama", new=AsyncMock(return_value={"message": {"content": "local"}})) as local,                 patch.object(agent, "_call_gemini", new=AsyncMock()) as remote:
+            async def go():
+                agent._FORCE_LOCAL.set(True)
+                return await agent._call_llm(None, history()[:2], True)
+            out = asyncio.run(go())
+        self.assertEqual(out["message"]["content"], "local")
+        local.assert_awaited_once()
+        remote.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()

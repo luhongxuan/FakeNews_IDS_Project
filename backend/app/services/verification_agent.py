@@ -26,6 +26,7 @@ import asyncio
 import json
 import os
 import re
+from contextvars import ContextVar
 from urllib.parse import urlparse
 
 import httpx
@@ -414,7 +415,13 @@ async def _call_gemini(client: httpx.AsyncClient, messages: list[dict], use_tool
     return _from_openai_response(response.json())
 
 
+# Bluesky (event_id "radar") text must never leave this machine, whatever LLM_PROVIDER says.
+_FORCE_LOCAL: ContextVar[bool] = ContextVar("verification_force_local", default=False)
+
+
 async def _call_llm(client: httpx.AsyncClient, messages: list[dict], use_tools: bool) -> dict:
+    if _FORCE_LOCAL.get():
+        return await _call_ollama(client, messages, use_tools)
     if LLM_PROVIDER == "anthropic":
         return await _call_anthropic(client, messages, use_tools)
     if LLM_PROVIDER == "gemini":
@@ -521,6 +528,7 @@ async def run_verification(
 async def _run_verification_inner(
     db: Session, thread_id: str, event_id: str, claim_text: str, post_date: str | None, progress_id: str | None,
 ) -> dict:
+    _FORCE_LOCAL.set(event_id == "radar")
     date_note = f" (posted on {post_date})" if post_date else ""
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -690,6 +698,6 @@ async def _run_verification_inner(
             "or all searches returned nothing usable). " + str(parsed.get("summary", ""))
         ).strip()
     parsed["queries_used"] = queries_used
-    parsed["model"] = MODEL_NAME
+    parsed["model"] = OLLAMA_MODEL if _FORCE_LOCAL.get() else MODEL_NAME
     parsed["tool_calls"] = tool_call_log
     return parsed
